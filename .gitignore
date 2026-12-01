@@ -42,3 +42,18 @@ logs/
 .Trashes
 ehthumbs.db
 Thumbs.db
+
+# Datasets - download separately
+datasets/
+
+# Training outputs and generated predictions
+runs/
+
+# Python environments and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Experiment tracking
+wandb/
