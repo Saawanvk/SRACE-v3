@@ -1,171 +1,96 @@
-// SRACEApiClient.cs — Unity ↔ Python backend bridge
-// Polls GET http://localhost:8000/room_state every 5 seconds via UnityWebRequest.
-// Parses the JSON response and pushes appliance states into SRACEManager.
-//
-// Also sends POST /set_occupancy when keyboard presets (1–5) change occupancy,
-// so Python physics stay in sync with the Unity demo.
-//
-// Usage:
-//   1. Attach this component to the same GameObject as SRACEManager
-//      (or any GameObject in the scene).
-//   2. Drag the SRACEManager reference in the Inspector.
-//   3. Start the Python backend: uvicorn backend.api:app --port 8000
-//   4. Press Play in Unity.
-
-using System;
+﻿using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
-using SRACE.Core;
 
 namespace SRACE.Core
 {
     public class SRACEApiClient : MonoBehaviour
     {
         [Header("Connection")]
-        [Tooltip("Base URL of the SRACE Python backend.")]
-        public string apiBaseUrl = "http://localhost:8000";
-
-        [Tooltip("How often to poll /room_state (seconds).")]
+        public string apiBaseUrl = "http://127.0.0.1:8000";
         public float pollInterval = 5f;
 
         [Header("References")]
-        [Tooltip("Drag the SRACEManager component here.")]
         public SRACEManager manager;
 
-        [Header("State")]
-        [Tooltip("Enable/disable API polling at runtime.")]
+        [Header("Simulation")]
         public bool pollingEnabled = true;
 
-        [Tooltip("Use PPO RL agent instead of greedy optimizer. Toggle with [M] key.")]
-        public bool usePPO = false;
-
-        private bool isPolling = false;
-        private int successCount = 0;
-        private int errorCount = 0;
-
-        // ══════════════════════════════════════════
-        //  LIFECYCLE
-        // ══════════════════════════════════════════
-
-        private void Start()
+        private readonly string[] modes =
         {
-            // Auto-find SRACEManager if not assigned
-            if (manager == null)
-                manager = GetComponent<SRACEManager>();
-            if (manager == null)
-                manager = FindObjectOfType<SRACEManager>();
-            if (manager == null)
-            {
-                Debug.LogError("[SRACEApiClient] No SRACEManager found! Disabling.");
-                enabled = false;
-                return;
-            }
+            "exact",
+            "constrained_reward",
+            "ppo",
+            "hybrid_ppo",
+            "stable_hybrid_ppo"
+        };
 
-            Debug.Log($"[SRACEApiClient] Starting — polling {apiBaseUrl} every {pollInterval}s");
-            Debug.Log($"[SRACEApiClient] Solver: {(usePPO ? "PPO (RL Agent)" : "Greedy (Algorithm)")} — press [M] to toggle");
-            StartCoroutine(PollLoop());
-        }
-
-        private void Update()
+        private readonly string[] zoneOrder =
         {
-            // [M] key toggles between Greedy and PPO solver
-            if (Input.GetKeyDown(KeyCode.M))
-            {
-                usePPO = !usePPO;
-                string mode = usePPO ? "🧠 PPO (RL Agent)" : "⚡ Greedy (Algorithm)";
-                Debug.Log($"[SRACEApiClient] Solver switched to: {mode}");
-            }
-        }
+            "Z3", "Z6", "Z2", "Z5", "Z1", "Z4"
+        };
 
-        // ══════════════════════════════════════════
-        //  POLLING LOOP
-        // ══════════════════════════════════════════
+        private int modeIndex = 4;
 
-        private IEnumerator PollLoop()
-        {
-            // Wait a frame for SRACEManager to finish Start()
-            yield return null;
+        private bool connected;
+        private bool requestSucceeded;
+        private bool stepRequested;
+        private bool resetRequested;
 
-            while (true)
-            {
-                if (pollingEnabled && !isPolling)
-                {
-                    yield return StartCoroutine(FetchRoomState());
-                }
+        private int[] pendingOccupancy;
+        private string pendingMode;
 
-                yield return new WaitForSeconds(pollInterval);
-            }
-        }
+        private int successCount;
+        private int errorCount;
 
-        // ══════════════════════════════════════════
-        //  GET /room_state
-        // ══════════════════════════════════════════
+        private float nextTick;
 
-        private IEnumerator FetchRoomState()
-        {
-            isPolling = true;
-            string endpoint = usePPO ? "ppo_action" : "room_state";
-            string url = $"{apiBaseUrl}/{endpoint}";
+        private ApiRoomState latestState;
 
-            using (var request = UnityWebRequest.Get(url))
-            {
-                request.timeout = 5; // 5-second timeout
-
-                yield return request.SendWebRequest();
-
-                if (request.result == UnityWebRequest.Result.ConnectionError ||
-                    request.result == UnityWebRequest.Result.ProtocolError)
-                {
-                    errorCount++;
-                    if (errorCount <= 3 || errorCount % 10 == 0)
-                    {
-                        Debug.LogWarning(
-                            $"[SRACEApiClient] GET /{endpoint} failed ({errorCount}x): {request.error}\n" +
-                            $"  Is the backend running? → uvicorn backend.api:app --port 8000");
-                    }
-                }
-                else
-                {
-                    successCount++;
-                    string json = request.downloadHandler.text;
-
-                    try
-                    {
-                        ParseAndApply(json);
-                    }
-                    catch (Exception ex)
-                    {
-                        Debug.LogError($"[SRACEApiClient] JSON parse error: {ex.Message}");
-                    }
-                }
-            }
-
-            isPolling = false;
-        }
-
-        // ══════════════════════════════════════════
-        //  JSON PARSING
-        // ══════════════════════════════════════════
-
-        // Unity's JsonUtility doesn't handle the nested response well,
-        // so we use wrapper classes that mirror the API response exactly.
+        // ==========================================
+        // API DATA MODELS
+        // ==========================================
 
         [Serializable]
         private class ApiRoomState
         {
             public string room_name;
             public ApiDimensions dimensions;
-            public ApiZoneInfo[] zones;
-            public ApiApplianceInfo[] appliances;
+            public ApiZone[] zones;
+            public ApiAppliance[] appliances;
+            public string[] zone_order;
+
             public float total_power_watts;
             public float max_power_watts;
             public float power_saved_pct;
+
             public string solver;
+            public string requested_mode;
             public float solve_time_ms;
-            public int occupied_zone_count;
+
             public int total_people;
+            public int occupied_zone_count;
+
+            public float avg_temp;
+            public float avg_effective_temp;
+            public float avg_co2;
+            public float avg_lux;
+
+            public bool feasible;
+            public bool ventilation_warning;
+
+            public string occupancy_source;
+            public int outside_detections;
+            public bool occupancy_pending;
+            public bool out_of_training_range;
+
+            public ApiMetrics metrics;
+            public ApiDecision decision;
+
+            public bool simulation_only;
         }
 
         [Serializable]
@@ -177,176 +102,763 @@ namespace SRACE.Core
         }
 
         [Serializable]
-        private class ApiZoneInfo
+        private class ApiZone
         {
             public int index;
+            public string id;
+
             public int row;
             public int col;
+
             public float cx;
             public float cy;
+
             public int occupancy;
             public bool covered;
+
             public float airflow_ms;
             public float lux;
+
+            public float temperature_c;
+            public float effective_temperature_c;
+            public float co2_ppm;
         }
 
         [Serializable]
-        private class ApiApplianceInfo
+        private class ApiAppliance
         {
             public string id;
-            public string type; // "fan" or "light"
+            public string type;
+
             public float x;
             public float y;
+
             public float power_watts;
             public bool active;
         }
 
-        private void ParseAndApply(string json)
+        [Serializable]
+        private class ApiMetrics
         {
-            var state = JsonUtility.FromJson<ApiRoomState>(json);
+            public int steps;
+            public int simulated_seconds;
 
-            if (state == null)
+            public float energy_wh;
+            public float baseline_energy_wh;
+            public float energy_saved_wh;
+
+            public int total_switches;
+            public int occupied_steps;
+
+            public float total_reward;
+        }
+
+        [Serializable]
+        private class ApiDecision
+        {
+            public string reason;
+        }
+
+        [Serializable]
+        private class OccupancyRequest
+        {
+            public int[] zone_people;
+        }
+
+        [Serializable]
+        private class ModeRequest
+        {
+            public string mode;
+        }
+
+        [Serializable]
+        private class ResetRequest
+        {
+            public int seed = 42;
+        }
+
+        // ==========================================
+        // STARTUP
+        // ==========================================
+
+        private IEnumerator Start()
+        {
+            if (manager == null)
+                manager = GetComponent<SRACEManager>();
+
+            if (manager == null)
+                manager = FindFirstObjectByType<SRACEManager>();
+
+            if (manager == null)
             {
-                Debug.LogWarning("[SRACEApiClient] Received null state from API.");
+                Debug.LogError("[SRACE-v3] Manager not found.");
+                enabled = false;
+                yield break;
+            }
+
+            yield return null;
+
+            if (!manager.IsReady)
+            {
+                Debug.LogError("[SRACE-v3] Manager initialization failed.");
+                enabled = false;
+                yield break;
+            }
+
+            apiBaseUrl = apiBaseUrl.TrimEnd('/');
+
+            Debug.Log("[SRACE-v3] API client initialized.");
+            Debug.Log("[SRACE-v3] Connecting to " + apiBaseUrl);
+
+            yield return FetchRoomState();
+
+            nextTick = Time.unscaledTime + pollInterval;
+
+            yield return CommandLoop();
+        }
+
+        // ==========================================
+        // KEYBOARD CONTROLS
+        // ==========================================
+
+        private void Update()
+        {
+            if (manager == null || !manager.IsReady)
+                return;
+
+            if (Input.GetKeyDown(KeyCode.Alpha1))
+            {
+                SendOccupancy(new int[] {0,0,0,0,0,0});
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha2))
+            {
+                SendOccupancy(new int[] {0,0,0,0,1,0});
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha3))
+            {
+                SendOccupancy(new int[] {0,0,3,3,0,0});
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha4))
+            {
+                SendOccupancy(new int[] {4,4,4,4,4,4});
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha5))
+            {
+                SendOccupancy(new int[] {5,5,0,0,0,0});
+            }
+
+            if (Input.GetKeyDown(KeyCode.M))
+            {
+                modeIndex = (modeIndex + 1) % modes.Length;
+                pendingMode = modes[modeIndex];
+
+                Debug.Log(
+                    "[SRACE-v3] Requested mode: " + pendingMode
+                );
+            }
+
+            if (Input.GetKeyDown(KeyCode.Space))
+                stepRequested = true;
+
+            if (Input.GetKeyDown(KeyCode.R))
+            {
+                pendingOccupancy = null;
+                pendingMode = null;
+                stepRequested = false;
+                resetRequested = true;
+            }
+
+            if (Input.GetKeyDown(KeyCode.T))
+            {
+                pollingEnabled = !pollingEnabled;
+
+                nextTick = Time.unscaledTime + pollInterval;
+
+                Debug.Log(
+                    "[SRACE-v3] Automatic ticks: " +
+                    pollingEnabled
+                );
+            }
+        }
+
+        public void SendOccupancy(int[] zonePeople)
+        {
+            if (zonePeople == null || zonePeople.Length != 6)
+            {
+                Debug.LogError("[SRACE-v3] Expected six occupancy values.");
                 return;
             }
 
-            var config = manager.Config;
-            if (config == null) return;
-
-            // ── Extract occupancy ──
-            int nZones = config.NZones;
-            int[] occupancy = new int[nZones];
-            bool[] coveredZones = new bool[nZones];
-
-            if (state.zones != null)
+            foreach (int count in zonePeople)
             {
-                for (int i = 0; i < state.zones.Length && i < nZones; i++)
+                if (count < 0)
                 {
-                    occupancy[state.zones[i].index] = state.zones[i].occupancy;
-                    coveredZones[state.zones[i].index] = state.zones[i].covered;
+                    Debug.LogError("[SRACE-v3] Negative occupancy rejected.");
+                    return;
                 }
             }
 
-            // ── Extract appliance states ──
-            int nFans = config.NFans;
-            int nLights = config.NLights;
-            int nProjectors = config.NProjectors;
-            bool[] fanStates = new bool[nFans];
-            bool[] lightStates = new bool[nLights];
-            bool[] projectorStates = new bool[nProjectors];
+            pendingOccupancy = (int[])zonePeople.Clone();
+        }
 
-            // Track fan/light/projector indices separately
-            int fanIdx = 0;
-            int lightIdx = 0;
-            int projIdx = 0;
+        // ==========================================
+        // SERIALIZED COMMAND LOOP
+        // ==========================================
 
-            if (state.appliances != null)
+        private IEnumerator CommandLoop()
+        {
+            while (true)
             {
-                for (int i = 0; i < state.appliances.Length; i++)
+                if (!connected)
                 {
-                    var app = state.appliances[i];
-                    if (app.type == "fan" && fanIdx < nFans)
-                    {
-                        fanStates[fanIdx] = app.active;
-                        fanIdx++;
-                    }
-                    else if (app.type == "light" && lightIdx < nLights)
-                    {
-                        lightStates[lightIdx] = app.active;
-                        lightIdx++;
-                    }
-                    else if (app.type == "projector" && projIdx < nProjectors)
-                    {
-                        projectorStates[projIdx] = app.active;
-                        projIdx++;
-                    }
-                }
-            }
+                    yield return new WaitForSecondsRealtime(2f);
 
-            // ── Push to SRACEManager ──
-            manager.ApplyApiState(
-                occupancy,
-                fanStates,
-                lightStates,
-                projectorStates,
-                coveredZones,
-                state.total_power_watts,
-                state.power_saved_pct
+                    yield return FetchRoomState();
+
+                    nextTick = Time.unscaledTime + pollInterval;
+
+                    continue;
+                }
+
+                if (resetRequested)
+                {
+                    resetRequested = false;
+
+                    string body = JsonUtility.ToJson(
+                        new ResetRequest()
+                    );
+
+                    yield return Request("POST", "reset", body, false);
+
+                    if (requestSucceeded)
+                        yield return FetchRoomState();
+
+                    nextTick = Time.unscaledTime + pollInterval;
+
+                    continue;
+                }
+
+                if (pendingMode != null)
+                {
+                    string requested = pendingMode;
+                    pendingMode = null;
+
+                    string body = JsonUtility.ToJson(
+                        new ModeRequest { mode = requested }
+                    );
+
+                    yield return Request(
+                        "POST", "set_mode", body, false
+                    );
+
+                    if (requestSucceeded)
+                        stepRequested = true;
+
+                    continue;
+                }
+
+                if (pendingOccupancy != null)
+                {
+                    int[] occupancy = pendingOccupancy;
+                    pendingOccupancy = null;
+
+                    string body = JsonUtility.ToJson(
+                        new OccupancyRequest
+                        {
+                            zone_people = occupancy
+                        }
+                    );
+
+                    yield return Request(
+                        "POST", "set_occupancy", body, false
+                    );
+
+                    if (requestSucceeded)
+                        stepRequested = true;
+
+                    continue;
+                }
+
+                bool automaticTick =
+                    pollingEnabled &&
+                    Time.unscaledTime >= nextTick;
+
+                if (stepRequested || automaticTick)
+                {
+                    stepRequested = false;
+
+                    yield return Request(
+                        "POST", "step", null, false
+                    );
+
+                    if (requestSucceeded)
+                        yield return FetchRoomState();
+
+                    nextTick = Time.unscaledTime +
+                               Mathf.Max(0.1f, pollInterval);
+
+                    continue;
+                }
+
+                yield return null;
+            }
+        }
+
+        // ==========================================
+        // HTTP TRANSPORT
+        // ==========================================
+
+        private IEnumerator FetchRoomState()
+        {
+            yield return Request(
+                "GET", "room_state", null, true
             );
-
-            if (successCount <= 1 || successCount % 20 == 0)
-            {
-                Debug.Log($"[SRACEApiClient] ✓ Poll #{successCount} — " +
-                          $"{state.total_people} people, {state.occupied_zone_count} zones occupied, " +
-                          $"{state.power_saved_pct:F1}% saved ({state.solve_time_ms:F1}ms solve)");
-            }
         }
 
-        // ══════════════════════════════════════════
-        //  POST /set_occupancy (send Unity state → Python)
-        // ══════════════════════════════════════════
-
-        /// <summary>
-        /// Send occupancy data to the Python backend.
-        /// Call this from SRACEManager when the user presses a preset key (1–5),
-        /// so Python physics recalculate for the new occupancy.
-        /// </summary>
-        public void SendOccupancy(int[] zonePeople)
+        private IEnumerator Request(
+            string method,
+            string endpoint,
+            string body,
+            bool applyState
+        )
         {
-            StartCoroutine(PostOccupancy(zonePeople));
-        }
+            requestSucceeded = false;
 
-        private IEnumerator PostOccupancy(int[] zonePeople)
-        {
-            string url = $"{apiBaseUrl}/set_occupancy";
+            string url = apiBaseUrl + "/" + endpoint;
 
-            // Build JSON: {"zone_people": [0, 0, 3, ...]}
-            var sb = new StringBuilder();
-            sb.Append("{\"zone_people\":[");
-            for (int i = 0; i < zonePeople.Length; i++)
+            using (var request = new UnityWebRequest(url, method))
             {
-                if (i > 0) sb.Append(",");
-                sb.Append(zonePeople[i]);
-            }
-            sb.Append("]}");
+                request.downloadHandler =
+                    new DownloadHandlerBuffer();
 
-            byte[] bodyRaw = Encoding.UTF8.GetBytes(sb.ToString());
+                if (body != null)
+                {
+                    request.uploadHandler =
+                        new UploadHandlerRaw(
+                            Encoding.UTF8.GetBytes(body)
+                        );
 
-            using (var request = new UnityWebRequest(url, "POST"))
-            {
-                request.uploadHandler = new UploadHandlerRaw(bodyRaw);
-                request.downloadHandler = new DownloadHandlerBuffer();
-                request.SetRequestHeader("Content-Type", "application/json");
+                    request.SetRequestHeader(
+                        "Content-Type",
+                        "application/json"
+                    );
+                }
+
                 request.timeout = 5;
 
                 yield return request.SendWebRequest();
 
-                if (request.result == UnityWebRequest.Result.ConnectionError ||
-                    request.result == UnityWebRequest.Result.ProtocolError)
+                if (request.result !=
+                    UnityWebRequest.Result.Success)
                 {
-                    Debug.LogWarning($"[SRACEApiClient] POST /set_occupancy failed: {request.error}");
+                    connected = false;
+                    errorCount++;
+
+                    Debug.LogWarning(
+                        "[SRACE-v3] " + method + " /" +
+                        endpoint + " failed: " +
+                        request.error + " " +
+                        request.downloadHandler.text
+                    );
+
+                    yield break;
                 }
-                else
+
+                if (applyState)
                 {
-                    Debug.Log($"[SRACEApiClient] ✓ Occupancy sent to backend → " +
-                              $"{request.downloadHandler.text}");
+                    try
+                    {
+                        ParseAndApply(
+                            request.downloadHandler.text
+                        );
+                    }
+                    catch (Exception ex)
+                    {
+                        connected = false;
+                        errorCount++;
+
+                        Debug.LogError(
+                            "[SRACE-v3] State rejected: " +
+                            ex.Message
+                        );
+
+                        yield break;
+                    }
                 }
+
+                connected = true;
+                requestSucceeded = true;
+                successCount++;
             }
         }
 
-        // ══════════════════════════════════════════
-        //  PUBLIC HELPERS
-        // ══════════════════════════════════════════
+        // ==========================================
+        // VALIDATE AND APPLY BACKEND STATE
+        // ==========================================
 
-        /// <summary>Status string for debug UI / HUD.</summary>
+        private void ParseAndApply(string json)
+        {
+            var state =
+                JsonUtility.FromJson<ApiRoomState>(json);
+
+            if (state == null ||
+                state.zones == null ||
+                state.appliances == null ||
+                state.metrics == null ||
+                state.dimensions == null ||
+                state.zone_order == null)
+            {
+                throw new Exception("Incomplete room state.");
+            }
+
+            var config = manager.Config;
+
+            if (state.zones.Length != 6 ||
+                state.appliances.Length != 12 ||
+                state.zone_order.Length != 6 ||
+                !state.simulation_only)
+            {
+                throw new Exception("Unexpected backend configuration.");
+            }
+
+            if (Mathf.Abs(state.max_power_watts - 690f) > 0.01f ||
+                Mathf.Abs(state.dimensions.width - config.width) > 0.01f ||
+                Mathf.Abs(state.dimensions.depth - config.depth) > 0.01f ||
+                Mathf.Abs(state.dimensions.ceiling_height -
+                          config.ceilingHeight) > 0.01f)
+            {
+                throw new Exception("Room configuration mismatch.");
+            }
+
+            int[] occupancy = new int[6];
+            bool[] covered = new bool[6];
+            bool[] seenZones = new bool[6];
+
+            for (int i = 0; i < 6; i++)
+            {
+                if (state.zone_order[i] != zoneOrder[i])
+                    throw new Exception("Zone order mismatch.");
+            }
+
+            foreach (var zone in state.zones)
+            {
+                int index = zone.index;
+
+                if (index < 0 || index >= 6 ||
+                    seenZones[index] ||
+                    zone.id != zoneOrder[index] ||
+                    zone.occupancy < 0)
+                {
+                    throw new Exception("Invalid zone mapping.");
+                }
+
+                seenZones[index] = true;
+
+                occupancy[index] = zone.occupancy;
+                covered[index] = zone.covered;
+            }
+
+            var appliances =
+                new Dictionary<string, ApiAppliance>();
+
+            foreach (var appliance in state.appliances)
+            {
+                if (string.IsNullOrEmpty(appliance.id) ||
+                    appliances.ContainsKey(appliance.id))
+                {
+                    throw new Exception("Invalid appliance ID.");
+                }
+
+                appliances.Add(appliance.id, appliance);
+            }
+
+            bool[] fans = new bool[6];
+            bool[] lights = new bool[6];
+
+            float calculatedPower = 0f;
+
+            for (int i = 0; i < 6; i++)
+            {
+                var fan = config.fans[i];
+                var light = config.lights[i];
+
+                if (!appliances.TryGetValue(
+                        fan.id, out ApiAppliance fanState) ||
+                    fanState.type != "fan")
+                {
+                    throw new Exception("Missing fan: " + fan.id);
+                }
+
+                if (!appliances.TryGetValue(
+                        light.id, out ApiAppliance lightState) ||
+                    lightState.type != "light")
+                {
+                    throw new Exception("Missing light: " + light.id);
+                }
+
+                ValidateAppliance(
+                    fanState, fan.x, fan.y, fan.powerWatts
+                );
+
+                ValidateAppliance(
+                    lightState, light.x, light.y, light.powerWatts
+                );
+
+                fans[i] = fanState.active;
+                lights[i] = lightState.active;
+
+                if (fans[i])
+                    calculatedPower += fan.powerWatts;
+
+                if (lights[i])
+                    calculatedPower += light.powerWatts;
+            }
+
+            if (Mathf.Abs(
+                    calculatedPower - state.total_power_watts
+                ) > 0.01f)
+            {
+                throw new Exception("Appliance power mismatch.");
+            }
+
+            int people = 0;
+
+            foreach (int count in occupancy)
+                people += count;
+
+            if (people != state.total_people)
+                throw new Exception("Occupancy total mismatch.");
+
+            manager.ApplyApiState(
+                occupancy,
+                fans,
+                lights,
+                new bool[0],
+                covered,
+                state.total_power_watts,
+                state.power_saved_pct,
+                state.avg_temp,
+                state.avg_co2,
+                state.solver
+            );
+
+            latestState = state;
+
+            int confirmedMode = Array.IndexOf(
+                modes, state.requested_mode
+            );
+
+            if (confirmedMode >= 0 && pendingMode == null)
+                modeIndex = confirmedMode;
+
+            Debug.Log(
+                "[SRACE-v3] Step " + state.metrics.steps +
+                " | " + state.solver +
+                " | People: " + state.total_people +
+                " | Power: " +
+                state.total_power_watts.ToString("F0") + " W" +
+                " | Feasible: " + state.feasible
+            );
+        }
+
+        private void ValidateAppliance(
+            ApiAppliance appliance,
+            float x,
+            float y,
+            float watts
+        )
+        {
+            if (Mathf.Abs(appliance.x - x) > 0.01f ||
+                Mathf.Abs(appliance.y - y) > 0.01f ||
+                Mathf.Abs(appliance.power_watts - watts) > 0.01f)
+            {
+                throw new Exception(
+                    "Appliance configuration mismatch: " +
+                    appliance.id
+                );
+            }
+        }
+
+        // ==========================================
+        // PERFORMANCE OVERLAY
+        // ==========================================
+
         public string GetStatusText()
         {
-            string solver = usePPO ? "PPO" : "Greedy";
-            if (!pollingEnabled) return $"API: Disabled ({solver})";
-            if (errorCount > 0 && successCount == 0)
-                return $"API: Connecting... ({errorCount} errors)";
-            return $"API: {solver} (poll #{successCount})";
+            if (!connected)
+                return "DISCONNECTED / CONNECTING";
+
+            return pollingEnabled
+                ? "CONNECTED - AUTO"
+                : "CONNECTED - PAUSED";
+        }
+
+        private void OnGUI()
+        {
+            float width = 340f;
+
+            GUILayout.BeginArea(
+                new Rect(
+                    Mathf.Max(10f, Screen.width - width - 15f),
+                    15f,
+                    width,
+                    Screen.height - 30f
+                ),
+                GUI.skin.box
+            );
+
+            GUILayout.Label("SRACE-v3 | SIMULATION");
+
+            Color oldColor = GUI.color;
+
+            GUI.color = connected
+                ? new Color(0.5f, 1f, 0.6f)
+                : new Color(1f, 0.45f, 0.45f);
+
+            GUILayout.Label(GetStatusText());
+
+            GUI.color = oldColor;
+
+            if (latestState != null)
+            {
+                var s = latestState;
+                var m = s.metrics;
+
+                if (!connected)
+                    GUILayout.Label("Showing last confirmed state");
+
+                GUILayout.Space(5);
+
+                GUILayout.Label("Controller: " + s.solver);
+
+                GUILayout.Label(
+                    "Simulated time: " +
+                    m.simulated_seconds + " s"
+                );
+
+                GUILayout.Label(
+                    "Occupancy: " + s.total_people +
+                    " | Source: " + s.occupancy_source
+                );
+
+                GUILayout.Label(
+                    "Power: " +
+                    s.total_power_watts.ToString("F0") +
+                    " / 690 W"
+                );
+
+                GUILayout.Label(
+                    "Power saving: " +
+                    s.power_saved_pct.ToString("F1") + "%"
+                );
+
+                GUILayout.Label(
+                    "Energy: " +
+                    m.energy_wh.ToString("F3") + " Wh"
+                );
+
+                GUILayout.Label(
+                    "Baseline: " +
+                    m.baseline_energy_wh.ToString("F3") + " Wh"
+                );
+
+                GUILayout.Label(
+                    "Energy saved: " +
+                    m.energy_saved_wh.ToString("F3") + " Wh"
+                );
+
+                string energySaving =
+                    m.baseline_energy_wh > 0f
+                    ? (
+                        100f * m.energy_saved_wh /
+                        m.baseline_energy_wh
+                      ).ToString("F2") + "%"
+                    : "N/A";
+
+                GUILayout.Label(
+                    "Cumulative saving: " + energySaving
+                );
+
+                GUILayout.Label(
+                    "Appliance switches: " +
+                    m.total_switches
+                );
+
+                GUILayout.Space(5);
+
+                GUILayout.Label(
+                    "Actual temperature: " +
+                    s.avg_temp.ToString("F2") + " C"
+                );
+
+                GUILayout.Label(
+                    "Effective temperature: " +
+                    s.avg_effective_temp.ToString("F2") + " C"
+                );
+
+                GUILayout.Label(
+                    "CO2: " +
+                    s.avg_co2.ToString("F0") + " ppm"
+                );
+
+                GUILayout.Label(
+                    "Illuminance: " +
+                    s.avg_lux.ToString("F1") + " lux"
+                );
+
+                GUILayout.Label(
+                    "Decision time: " +
+                    s.solve_time_ms.ToString("F3") + " ms"
+                );
+
+                GUI.color = s.feasible
+                    ? new Color(0.5f, 1f, 0.6f)
+                    : new Color(1f, 0.45f, 0.45f);
+
+                GUILayout.Label(
+                    "Service: " +
+                    (s.feasible ? "FEASIBLE" : "VIOLATION")
+                );
+
+                GUI.color = oldColor;
+
+                if (s.ventilation_warning)
+                    GUILayout.Label("WARNING: Ventilation required");
+
+                if (s.out_of_training_range)
+                    GUILayout.Label("WARNING: Outside training range");
+
+                if (s.decision != null)
+                    GUILayout.Label(
+                        "Decision: " + s.decision.reason
+                    );
+
+                GUILayout.Space(5);
+
+                GUILayout.Label("ZONE OCCUPANCY");
+
+                for (int i = 0; i < s.zones.Length; i++)
+                {
+                    var z = s.zones[i];
+
+                    GUILayout.Label(
+                        z.id + ": " + z.occupancy +
+                        " people | " +
+                        z.lux.ToString("F0") + " lx | " +
+                        z.airflow_ms.ToString("F2") + " m/s"
+                    );
+                }
+            }
+
+            GUILayout.Space(8);
+
+            GUILayout.Label("KEYBOARD CONTROLS");
+            GUILayout.Label("1 Empty | 2 Single | 3 Cluster");
+            GUILayout.Label("4 Full | 5 Front row");
+            GUILayout.Label("M Controller | R Reset");
+            GUILayout.Label("Space Step | T Pause / Resume");
+
+            GUILayout.EndArea();
         }
     }
 }

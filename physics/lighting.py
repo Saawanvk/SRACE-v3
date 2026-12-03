@@ -1,21 +1,18 @@
+
 """
-lighting.py — Cosine-law illuminance model for ceiling fixtures.
+lighting.py — Lambertian illuminance model
+for ceiling-mounted classroom fixtures.
 
-Each ceiling light emits downward in a Lambertian (cosine) pattern.
-Illuminance at a point on the floor:
+Illuminance at the working plane:
 
-    E(l, z) = (Φ · cos³θ) / (2π · h²)
+    E = (Phi * cos(theta)^4) / (pi * h^2)
 
 where:
-    Φ = luminous flux in lumens
-    h = mounting height
-    θ = angle from nadir: tan(θ) = d/h
-    cos θ = h / √(d² + h²)
+    Phi = luminous flux in lumens
+    h = vertical distance above working plane
+    theta = angle from downward vertical
 
-This is physically correct for ceiling-mounted fixtures radiating
-into a hemisphere (not a full sphere like a bare bulb).
-
-Returns a lux matrix of shape (n_lights, n_zones).
+Returns a matrix of shape (n_lights, n_zones).
 """
 
 import numpy as np
@@ -23,38 +20,68 @@ import numpy as np
 from core.room_config import RoomConfig
 
 
-def compute_lux_matrix(cfg: RoomConfig) -> np.ndarray:
+# Standard assumed classroom desk height (m)
+WORKING_PLANE_HEIGHT = 0.75
+
+
+def compute_lux_matrix(
+    cfg: RoomConfig,
+    working_plane_height: float = WORKING_PLANE_HEIGHT
+) -> np.ndarray:
     """
-    Compute illuminance contribution of each light to each zone.
-
-    Uses cosine-law for downward-emitting ceiling fixtures.
-    Formula: E = (Φ · cos³θ) / (2π · h²)
-
-    This gives realistic values: ~140 lux directly under an 800-lumen
-    fixture at 3m height, decaying with angle.
-
-    Args:
-        cfg: Room configuration.
+    Calculate illuminance contribution from
+    each light to each zone centre.
 
     Returns:
-        np.ndarray of shape (n_lights, n_zones) — lux values.
+        Matrix of shape (n_lights, n_zones).
+        All values are in lux.
     """
+
+    if working_plane_height < 0:
+        raise ValueError(
+            "Working plane height cannot be negative."
+        )
+
     n_lights = cfg.n_lights
     n_zones = cfg.n_zones
-    matrix = np.zeros((n_lights, n_zones))
+
+    matrix = np.zeros(
+        (n_lights, n_zones),
+        dtype=float
+    )
 
     for li, light in enumerate(cfg.lights):
-        h = light.height_above_floor
+
+        h = (
+            light.height_above_floor
+            - working_plane_height
+        )
+
+        if h <= 0:
+            raise ValueError(
+                f"Invalid mounting height for {light.id}"
+            )
+
         h_sq = h * h
+
         for zi, zone in enumerate(cfg.zones):
+
             dx = light.x - zone.cx
             dy = light.y - zone.cy
+
             horiz_dist_sq = dx * dx + dy * dy
+
             total_dist_sq = horiz_dist_sq + h_sq
-            # cos θ = h / r  where r = √(d² + h²)
+
             cos_theta = h / np.sqrt(total_dist_sq)
-            # Cosine-law: E = (Φ · cos³θ) / (2π · h²)
-            matrix[li, zi] = (light.lumens * cos_theta**3) / (2.0 * np.pi * h_sq)
+
+            # Normalized Lambertian illumination
+
+            matrix[li, zi] = (
+                light.lumens * cos_theta**4
+            ) / (
+                np.pi * h_sq
+            )
 
     return matrix
 
@@ -62,17 +89,52 @@ def compute_lux_matrix(cfg: RoomConfig) -> np.ndarray:
 def total_lux_per_zone(
     lux_matrix: np.ndarray,
     active_lights: np.ndarray,
-    ambient_lux: float = 0.0,
+    ambient_lux: float = 0.0
 ) -> np.ndarray:
     """
-    Total illuminance per zone from active lights + ambient.
+    Calculate total illumination per zone.
 
     Args:
-        lux_matrix: (n_lights, n_zones) from compute_lux_matrix.
-        active_lights: Boolean array of length n_lights.
-        ambient_lux: Background light level.
+        lux_matrix:
+            Shape (n_lights, n_zones).
+
+        active_lights:
+            Boolean or binary 0/1 array.
+
+        ambient_lux:
+            Background illumination.
 
     Returns:
-        np.ndarray of shape (n_zones,) — total lux per zone.
+        Array of shape (n_zones,).
     """
-    return lux_matrix[active_lights].sum(axis=0) + ambient_lux
+
+    lux_matrix = np.asarray(
+        lux_matrix,
+        dtype=float
+    )
+
+    active_lights = np.asarray(active_lights)
+
+    if lux_matrix.ndim != 2:
+        raise ValueError(
+            "Lux matrix must be two-dimensional."
+        )
+
+    if active_lights.shape != (lux_matrix.shape[0],):
+        raise ValueError(
+            "Active light vector size mismatch."
+        )
+
+    if not np.all(
+        np.isin(active_lights, [0, 1])
+    ):
+        raise ValueError(
+            "Light states must be binary."
+        )
+
+    active_lights = active_lights.astype(bool)
+
+    return (
+        lux_matrix[active_lights].sum(axis=0)
+        + ambient_lux
+    )

@@ -1,10 +1,11 @@
-"""
-coverage.py — Builds the coverage matrix from physics outputs.
+﻿"""
+coverage.py - Continuous appliance service evaluation.
 
-Combines airflow, thermal, CO₂, and lux contributions into a single
-binary coverage matrix C[appliance][zone] used by the set-cover optimizers.
+An occupied zone is served only when both its airflow
+and illumination requirements are satisfied.
 
-Also stores raw continuous values for comfort scoring and RL training.
+Binary coverage is retained for legacy compatibility,
+but is not used to determine optimization feasibility.
 """
 
 import numpy as np
@@ -13,18 +14,6 @@ from core.room_config import RoomConfig
 
 
 class CoverageResult:
-    """
-    Complete coverage analysis for the current room state.
-
-    Attributes:
-        binary: (n_appliances, n_zones) — 1 if appliance meaningfully covers zone
-        airflow_matrix: (n_fans, n_zones) — raw airflow in m/s
-        thermal_impact: (n_fans, n_zones) — ΔT cooling per fan
-        co2_reduction: (n_fans, n_zones) — CO₂ ppm reduction per fan
-        lux_matrix: (n_lights, n_zones) — lux contribution per light
-        appliance_ids: ordered list of appliance IDs (fans first, then lights)
-        appliance_watts: ordered list of power consumption
-    """
 
     def __init__(
         self,
@@ -35,100 +24,234 @@ class CoverageResult:
         lux_matrix: np.ndarray,
         occupied_zones: set[int],
     ):
-        self.cfg = cfg
-        self.airflow_matrix = airflow_matrix
-        self.thermal_impact = thermal_impact
-        self.co2_reduction = co2_reduction
-        self.lux_matrix = lux_matrix
-        self.occupied_zones = occupied_zones
 
-        # Build appliance metadata (fans, then lights, then projectors)
+        self.cfg = cfg
+
+        if cfg.n_projectors != 0:
+            raise ValueError(
+                "This evaluator supports fans and lights only"
+            )
+
+        self.airflow_matrix = np.asarray(
+            airflow_matrix, dtype=float
+        )
+
+        self.thermal_impact = np.asarray(
+            thermal_impact, dtype=float
+        )
+
+        self.co2_reduction = np.asarray(
+            co2_reduction, dtype=float
+        )
+
+        self.lux_matrix = np.asarray(
+            lux_matrix, dtype=float
+        )
+
+        self.occupied_zones = set(occupied_zones)
+
+        self.occupied_indices = np.array(
+            sorted(self.occupied_zones), dtype=int
+        )
+
+        if any(
+            zi < 0 or zi >= cfg.n_zones
+            for zi in self.occupied_zones
+        ):
+            raise ValueError("Invalid occupied zone index")
+
         self.appliance_ids = (
             [f.id for f in cfg.fans]
             + [l.id for l in cfg.lights]
-            + [p.id for p in cfg.projectors]
         )
+
         self.appliance_watts = np.array(
             [f.power_watts for f in cfg.fans]
-            + [l.power_watts for l in cfg.lights]
-            + [p.power_watts for p in cfg.projectors]
+            + [l.power_watts for l in cfg.lights],
+            dtype=float
         )
 
-        # Build binary coverage matrix
+        self.n_appliances = len(self.appliance_ids)
+
+        self.target_airflow = cfg.comfort.min_airflow_ms
+        self.target_lux = cfg.comfort.target_lux
+        self.ambient_lux = cfg.ambient_lux
+
+        if self.target_airflow <= 0 or self.target_lux <= 0:
+            raise ValueError("Comfort targets must be positive")
+
+        if np.any(self.appliance_watts <= 0):
+            raise ValueError("Appliance wattages must be positive")
+
+        expected_fan_shape = (
+            cfg.n_fans, cfg.n_zones
+        )
+
+        expected_light_shape = (
+            cfg.n_lights, cfg.n_zones
+        )
+
+        if self.airflow_matrix.shape != expected_fan_shape:
+            raise ValueError("Invalid airflow matrix shape")
+
+        if self.thermal_impact.shape != expected_fan_shape:
+            raise ValueError("Invalid thermal matrix shape")
+
+        if self.co2_reduction.shape != expected_fan_shape:
+            raise ValueError("Invalid CO2 matrix shape")
+
+        if self.lux_matrix.shape != expected_light_shape:
+            raise ValueError("Invalid lux matrix shape")
+
+        for matrix in (
+            self.airflow_matrix,
+            self.lux_matrix,
+        ):
+            if not np.all(np.isfinite(matrix)):
+                raise ValueError("Non-finite physics values")
+
+            if np.any(matrix < 0):
+                raise ValueError("Negative physics contributions")
+
+        # Legacy diagnostic coverage only.
         self.binary = self._build_binary_coverage(cfg)
 
-    def _build_binary_coverage(self, cfg: RoomConfig) -> np.ndarray:
-        """
-        Construct binary coverage matrix.
+    def _build_binary_coverage(self, cfg):
 
-        Fan covers a zone if:
-          - airflow >= min_airflow_ms, OR
-          - thermal_impact >= 0.5°C (meaningful cooling)
+        fan_binary = (
+            self.airflow_matrix >= self.target_airflow
+        ).astype(int)
 
-        Light covers a zone if:
-          - lux contribution >= target_lux * 0.3 (meaningful contribution)
+        light_binary = (
+            self.lux_matrix >= 20.0
+        ).astype(int)
 
-        Projector covers a zone if:
-          - zone is within coverage_radius
-        """
-        n_fans = cfg.n_fans
-        n_lights = cfg.n_lights
-        n_projectors = cfg.n_projectors
-        n_zones = cfg.n_zones
-        n_total = n_fans + n_lights + n_projectors
+        return np.vstack([
+            fan_binary,
+            light_binary
+        ])
 
-        binary = np.zeros((n_total, n_zones), dtype=int)
+    def covered_zones(self, appliance_idx):
 
-        # Fan coverage
-        airflow_threshold = cfg.comfort.min_airflow_ms * 0.8
-        for fi in range(n_fans):
-            for zi in range(n_zones):
-                airflow_ok = self.airflow_matrix[fi, zi] >= airflow_threshold
-                thermal_ok = self.thermal_impact[fi, zi] >= 0.5
-                if airflow_ok or thermal_ok:
-                    binary[fi, zi] = 1
+        return set(
+            np.where(
+                self.binary[appliance_idx] == 1
+            )[0]
+        )
 
-        # Light coverage
-        lux_threshold = 20.0
-        for li in range(n_lights):
-            for zi in range(n_zones):
-                if self.lux_matrix[li, zi] >= lux_threshold:
-                    binary[n_fans + li, zi] = 1
+    def evaluate(self, states):
 
-        # Projector coverage — within coverage_radius
-        for pi, proj in enumerate(cfg.projectors):
-            for zi in range(n_zones):
-                z = cfg.zones[zi]
-                dx = proj.x - z.cx
-                dy = proj.y - z.cy
-                dist = np.sqrt(dx*dx + dy*dy)
-                if dist <= proj.coverage_radius:
-                    binary[n_fans + n_lights + pi, zi] = 1
+        states = np.asarray(states)
 
-        return binary
+        if states.shape != (self.n_appliances,):
+            raise ValueError("Invalid appliance state shape")
 
-    def covered_zones(self, appliance_idx: int) -> set[int]:
-        """Set of zone indices covered by a given appliance."""
-        return set(np.where(self.binary[appliance_idx] == 1)[0])
+        if not np.all(np.isin(states, [0, 1])):
+            raise ValueError("States must be binary")
+
+        states = states.astype(np.int8)
+
+        fan_states = states[:self.cfg.n_fans]
+
+        light_states = states[
+            self.cfg.n_fans:
+        ]
+
+        airflow = (
+            fan_states @ self.airflow_matrix
+        )
+
+        lux = (
+            light_states @ self.lux_matrix
+            + self.ambient_lux
+        )
+
+        airflow_ok = (
+            airflow >= self.target_airflow - 1e-8
+        )
+
+        lighting_ok = (
+            lux >= self.target_lux - 1e-8
+        )
+
+        served = airflow_ok & lighting_ok
+
+        zones_covered = (
+            set(np.where(served)[0])
+            & self.occupied_zones
+        )
+
+        uncovered = (
+            self.occupied_zones - zones_covered
+        )
+
+        occ = self.occupied_indices
+
+        airflow_deficit = np.maximum(
+            0.0,
+            1.0 - airflow[occ] / self.target_airflow
+        )
+
+        lighting_deficit = np.maximum(
+            0.0,
+            1.0 - lux[occ] / self.target_lux
+        )
+
+        total_deficit = float(
+            airflow_deficit.sum()
+            + lighting_deficit.sum()
+        )
+
+        n_occupied = len(occ)
+
+        coverage_fraction = (
+            len(zones_covered) / n_occupied
+            if n_occupied else 1.0
+        )
+
+        selected_indices = [
+            int(i)
+            for i in np.flatnonzero(states)
+        ]
+
+        return {
+            "states": states.copy(),
+            "selected": [
+                self.appliance_ids[i]
+                for i in selected_indices
+            ],
+            "selected_indices": selected_indices,
+            "total_watts": float(
+                states @ self.appliance_watts
+            ),
+            "zones_covered": zones_covered,
+            "uncovered_zones": uncovered,
+            "coverage_fraction": coverage_fraction,
+            "feasible": len(uncovered) == 0,
+            "airflow": airflow,
+            "lux": lux,
+            "airflow_ok": airflow_ok,
+            "lighting_ok": lighting_ok,
+            "total_deficit": total_deficit,
+        }
 
     def print_summary(self):
-        """Print coverage matrix summary."""
-        cfg = self.cfg
-        print(f"\n{'─'*50}")
-        print("  Coverage Matrix Summary")
-        print(f"{'─'*50}")
 
-        for ai, aid in enumerate(self.appliance_ids):
-            zones_covered = self.covered_zones(ai)
-            occ_covered = zones_covered & self.occupied_zones
-            print(f"  {aid:>4s}  ({self.appliance_watts[ai]:3.0f}W)  "
-                  f"covers {len(zones_covered):2d} zones  "
-                  f"({len(occ_covered)} occupied)")
+        all_on = np.ones(
+            self.n_appliances, dtype=np.int8
+        )
 
-        total_coverable = set()
-        for ai in range(len(self.appliance_ids)):
-            total_coverable |= self.covered_zones(ai)
-        uncoverable = self.occupied_zones - total_coverable
-        if uncoverable:
-            print(f"\n  ⚠ {len(uncoverable)} occupied zones not coverable by any appliance!")
-        print(f"{'─'*50}\n")
+        result = self.evaluate(all_on)
+
+        print("\nContinuous coverage summary")
+        print("Occupied zones:", self.occupied_zones)
+        print("Maximum power:", result["total_watts"])
+        print("All-on airflow:", result["airflow"])
+        print("All-on illumination:", result["lux"])
+        print("All-on feasible:", result["feasible"])
+
+        if not result["feasible"]:
+            print(
+                "Unserviceable occupied zones:",
+                result["uncovered_zones"]
+            )

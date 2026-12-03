@@ -57,3 +57,22 @@ __pycache__/
 
 # Experiment tracking
 wandb/
+
+# SRACE-v3 local backups and temporary files
+backups/
+*.bak
+unity_integration_source.txt
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Generated PPO training artifacts
+models/srace_v3/
+
+# Python test caches
+.pytest_cache/
+.coverage

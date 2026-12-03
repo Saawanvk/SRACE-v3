@@ -1,0 +1,10 @@
+{
+    "total_steps": 900,
+    "occupied_steps": 900,
+    "optimizer_corrections": 13,
+    "occupied_acceptance_pct": 98.55555555555556,
+    "changed_actions": 13,
+    "corrected_bits": 39,
+    "energy_delta_vs_raw_ppo_wh": -2.763888888888914,
+    "energy_delta_vs_exact_wh": 62.80555555555566
+}

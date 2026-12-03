@@ -287,7 +287,7 @@ class HomographyZoneMapper:
             bot_pt = np.array([[[x, self.room_depth]]], dtype=np.float32)
             top_px = cv2.perspectiveTransform(top_pt, H_inv)[0, 0].astype(int)
             bot_px = cv2.perspectiveTransform(bot_pt, H_inv)[0, 0].astype(int)
-            cv2.line(overlay, tuple(top_px), tuple(bot_px), (0, 255, 255), 1)
+            cv2.line(overlay, tuple(top_px), tuple(bot_px), (0, 255, 255), 3)
 
         # Horizontal lines (row boundaries)
         for r in range(self.n_zone_rows + 1):
@@ -296,7 +296,7 @@ class HomographyZoneMapper:
             right_pt = np.array([[[self.room_width, y]]], dtype=np.float32)
             left_px = cv2.perspectiveTransform(left_pt, H_inv)[0, 0].astype(int)
             right_px = cv2.perspectiveTransform(right_pt, H_inv)[0, 0].astype(int)
-            cv2.line(overlay, tuple(left_px), tuple(right_px), (0, 255, 255), 1)
+            cv2.line(overlay, tuple(left_px), tuple(right_px), (0, 255, 255), 3)
 
         # Draw zone labels at centers
         for r in range(self.n_zone_rows):

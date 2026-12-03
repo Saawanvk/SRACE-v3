@@ -1,300 +1,236 @@
 
-from ultralytics import YOLO
-from pathlib import Path
 import cv2
 import csv
-import numpy as np
+from pathlib import Path
+
+from zone_mapping import process_frame, ZONES
 
 # --------------------------------------------------
 # CONFIGURATION
 # --------------------------------------------------
 
-MODEL_PATH = (
-    "runs/detect/runs/airc/yolov8n_classroom/weights/best.pt"
-)
-
 IMAGE_DIR = Path("datasets/airc_person/images/test")
 
 OUTPUT_DIR = Path("runs/airc/zone_occupancy")
+
+ANNOTATED_DIR = OUTPUT_DIR / "annotated"
+
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+ANNOTATED_DIR.mkdir(parents=True, exist_ok=True)
 
-CONFIDENCE = 0.25
-
-# --------------------------------------------------
-# LOAD MODEL
-# --------------------------------------------------
-
-model = YOLO(MODEL_PATH)
+CSV_PATH = OUTPUT_DIR / "zone_occupancy.csv"
 
 # --------------------------------------------------
-# NINE ROOM ZONES
-#
-# Coordinates are normalized:
-# x = horizontal position / image width
-# y = vertical position / image height
-#
-# These are initial approximate calibration points.
-# Each zone is a polygon.
+# PROCESS TEST DATASET
 # --------------------------------------------------
 
-ZONES = {
-    "Z1": [(0, 0), (.40, 0), (.37, .52), (0, .52)],
-    "Z2": [(.40, 0), (.61, 0), (.63, .52), (.37, .52)],
-    "Z3": [(.61, 0), (1, 0), (1, .52), (.63, .52)],
+def main():
 
-    "Z4": [(0, .52), (.37, .52), (.46, .78), (0, .78)],
-    "Z5": [(.37, .52), (.63, .52), (.62, .78), (.46, .78)],
-    "Z6": [(.63, .52), (1, .52), (1, .78), (.62, .78)],
+    if not IMAGE_DIR.exists():
+        print("Error: Test image directory not found.")
+        return
 
-    "Z7": [(0, .78), (.46, .78), (.45, 1), (0, 1)],
-    "Z8": [(.46, .78), (.62, .78), (.62, 1), (.45, 1)],
-    "Z9": [(.62, .78), (1, .78), (1, 1), (.62, 1)]
-}
-
-COLORS = [
-    (255, 80, 50),
-    (200, 50, 200),
-    (50, 220, 50),
-    (0, 220, 255),
-    (50, 50, 255),
-    (255, 180, 0),
-    (255, 50, 180),
-    (200, 120, 50),
-    (0, 150, 255)
-]
-
-# --------------------------------------------------
-# CONVERT NORMALIZED POLYGONS TO IMAGE COORDINATES
-# --------------------------------------------------
-
-def get_zone_polygons(width, height):
-
-    polygons = {}
-
-    for name, points in ZONES.items():
-
-        polygons[name] = np.array(
-            [
-                (int(x * width), int(y * height))
-                for x, y in points
-            ],
-            dtype=np.int32
+    image_files = sorted([
+        path for path in IMAGE_DIR.iterdir()
+        if path.suffix.lower() in (
+            ".jpg", ".jpeg", ".png"
         )
+    ])
 
-    return polygons
+    if not image_files:
+        print("Error: No test images found.")
+        return
 
+    csv_rows = []
 
-# --------------------------------------------------
-# FIND WHICH ZONE CONTAINS A PERSON
-# --------------------------------------------------
-
-def find_zone(cx, cy, polygons):
-
-    point = (float(cx), float(cy))
-
-    for name, polygon in polygons.items():
-
-        inside = cv2.pointPolygonTest(
-            polygon,
-            point,
-            False
-        )
-
-        if inside >= 0:
-            return name
-
-    return None
-
-
-# --------------------------------------------------
-# DRAW OCCUPANCY OVERLAY
-# --------------------------------------------------
-
-def draw_overlay(image, polygons, counts):
-
-    overlay = image.copy()
-
-    for index, (name, polygon) in enumerate(polygons.items()):
-
-        color = COLORS[index]
-
-        cv2.fillPoly(
-            overlay,
-            [polygon],
-            color
-        )
-
-        cv2.polylines(
-            image,
-            [polygon],
-            True,
-            color,
-            3
-        )
-
-        # Transparent zone shading
-        image[:] = cv2.addWeighted(
-            overlay,
-            0.12,
-            image,
-            0.88,
-            0
-        )
-
-        moments = cv2.moments(polygon)
-
-        if moments["m00"] != 0:
-            cx = int(moments["m10"] / moments["m00"])
-            cy = int(moments["m01"] / moments["m00"])
-
-            text = f"{name}: {counts[name]}"
-
-            cv2.putText(
-                image,
-                text,
-                (cx - 45, cy),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
-                (255, 255, 255),
-                4
-            )
-
-            cv2.putText(
-                image,
-                text,
-                (cx - 45, cy),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.75,
-                (0, 0, 0),
-                2
-            )
-
-    total = sum(counts.values())
-
-    cv2.rectangle(
-        image,
-        (10, 10),
-        (330, 55),
-        (20, 20, 20),
-        -1
-    )
-
-    cv2.putText(
-        image,
-        f"TOTAL OCCUPANCY: {total}",
-        (20, 40),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.8,
-        (0, 255, 255),
-        2
-    )
-
-    return image
-
-
-# --------------------------------------------------
-# PROCESS TEST IMAGES
-# --------------------------------------------------
-
-csv_rows = []
-
-image_files = sorted(IMAGE_DIR.glob("*.jpg"))
-
-for image_path in image_files:
-
-    image = cv2.imread(str(image_path))
-
-    if image is None:
-        continue
-
-    height, width = image.shape[:2]
-
-    polygons = get_zone_polygons(width, height)
-
-    counts = {
-        name: 0 for name in ZONES
+    zone_totals = {
+        zone: 0 for zone in ZONES
     }
 
-    result = model.predict(
-        source=image,
-        conf=CONFIDENCE,
-        imgsz=640,
-        device="cpu",
-        verbose=False
-    )[0]
+    total_detected = 0
+    total_inside = 0
+    total_outside = 0
 
-    # Person detections
-    if result.boxes is not None:
+    print("\n" + "=" * 60)
+    print("SRACE - SIX ZONE OCCUPANCY EVALUATION")
+    print("=" * 60)
 
-        for box in result.boxes.xyxy.cpu().numpy():
+    print(f"Test images found: {len(image_files)}")
+    print(f"Number of zones: {len(ZONES)}")
+    print()
 
-            x1, y1, x2, y2 = box
+    # ----------------------------------------------
+    # PROCESS EACH IMAGE
+    # ----------------------------------------------
 
-            # Bounding-box centre
-            cx = (x1 + x2) / 2
-            cy = (y1 + y2) / 2
+    for index, image_path in enumerate(
+        image_files, start=1
+    ):
 
-            zone = find_zone(cx, cy, polygons)
+        image = cv2.imread(str(image_path))
 
-            if zone is not None:
-                counts[zone] += 1
+        if image is None:
+            print(f"Could not read: {image_path.name}")
+            continue
 
-    total = sum(counts.values())
+        # Reuse calibrated YOLO mapping
 
-    row = {
-        "image": image_path.name,
-        "total_occupancy": total
-    }
+        annotated, counts = process_frame(image)
 
-    for zone in ZONES:
-        row[zone] = counts[zone]
-
-    csv_rows.append(row)
-
-    # Save overlay for first image
-    if image_path == image_files[0]:
-
-        annotated = draw_overlay(
-            image.copy(),
-            polygons,
-            counts
+        inside = sum(
+            counts[zone] for zone in ZONES
         )
 
-        cv2.imwrite(
-            str(OUTPUT_DIR / "zone_sample.jpg"),
-            annotated
+        outside = counts["OUTSIDE"]
+
+        detected = inside + outside
+
+        # ------------------------------------------
+        # STORE OCCUPANCY DATA
+        # ------------------------------------------
+
+        row = {
+            "image": image_path.name,
+            "total_detected": detected,
+            "total_occupancy": inside
+        }
+
+        for zone in ZONES:
+
+            row[zone] = counts[zone]
+
+            zone_totals[zone] += counts[zone]
+
+        row["outside"] = outside
+
+        csv_rows.append(row)
+
+        total_detected += detected
+        total_inside += inside
+        total_outside += outside
+
+        # ------------------------------------------
+        # SAVE ANNOTATED IMAGE
+        # ------------------------------------------
+
+        output_path = (
+            ANNOTATED_DIR /
+            f"{image_path.stem}_zones.jpg"
         )
 
-    print(
-        f"{image_path.name} | Total: {total} | "
-        + " ".join(
-            f"{zone}:{counts[zone]}" for zone in ZONES
+        if not cv2.imwrite(
+            str(output_path), annotated
+        ):
+            print(f"Warning: Could not save {output_path}")
+
+        # Save first successfully processed sample
+
+        if len(csv_rows) == 1:
+
+            cv2.imwrite(
+                str(OUTPUT_DIR / "zone_sample.jpg"),
+                annotated
+            )
+
+        # ------------------------------------------
+        # PRINT IMAGE RESULTS
+        # ------------------------------------------
+
+        print(
+            f"[{index}/{len(image_files)}] "
+            f"{image_path.name} | "
+            f"Detected: {detected} | "
+            f"Inside: {inside} | "
+            + " ".join(
+                f"{zone}:{counts[zone]}"
+                for zone in ZONES
+            )
+            + f" | Outside: {outside}"
         )
-    )
 
+    # ----------------------------------------------
+    # SAVE CSV RESULTS
+    # ----------------------------------------------
 
-# --------------------------------------------------
-# SAVE CSV
-# --------------------------------------------------
+    if not csv_rows:
 
-if csv_rows:
+        print("No images were successfully processed.")
+        return
 
     with open(
-        OUTPUT_DIR / "zone_occupancy.csv",
+        CSV_PATH,
         "w",
-        newline=""
+        newline="",
+        encoding="utf-8"
     ) as file:
 
         writer = csv.DictWriter(
             file,
-            fieldnames=csv_rows[0].keys()
+            fieldnames=[
+                "image",
+                "total_detected",
+                "total_occupancy",
+                *ZONES.keys(),
+                "outside"
+            ]
         )
 
         writer.writeheader()
         writer.writerows(csv_rows)
 
+    # ----------------------------------------------
+    # CALCULATE SUMMARY STATISTICS
+    # ----------------------------------------------
 
-print("\nZone occupancy processing complete.")
-print("Images processed:", len(csv_rows))
-print("Overlay:", OUTPUT_DIR / "zone_sample.jpg")
-print("CSV:", OUTPUT_DIR / "zone_occupancy.csv")
+    processed = len(csv_rows)
+
+    assignment_rate = (
+        100 * total_inside / total_detected
+        if total_detected > 0
+        else 0.0
+    )
+
+    average_occupancy = total_inside / processed
+
+    # ----------------------------------------------
+    # PRINT FINAL SUMMARY
+    # ----------------------------------------------
+
+    print("\n" + "=" * 60)
+    print("FINAL OCCUPANCY SUMMARY")
+    print("=" * 60)
+
+    print(f"Images processed: {processed}")
+    print(f"Total detections: {total_detected}")
+    print(f"Total in-zone detections: {total_inside}")
+    print(f"Total outside detections: {total_outside}")
+
+    print(
+        f"Average occupancy per image: "
+        f"{average_occupancy:.2f}"
+    )
+
+    print(
+        f"Zone assignment rate: "
+        f"{assignment_rate:.2f}%"
+    )
+
+    print("\nZone-wise totals:")
+
+    for zone, count in zone_totals.items():
+
+        print(
+            f"{zone}: {count} | "
+            f"Average: {count / processed:.2f}"
+        )
+
+    print("\nOutput files:")
+    print(f"CSV: {CSV_PATH}")
+    print(f"Annotated images: {ANNOTATED_DIR}")
+    print(f"Sample: {OUTPUT_DIR / 'zone_sample.jpg'}")
+
+    print("\nProcessing completed successfully.")
+
+
+if __name__ == "__main__":
+    main()

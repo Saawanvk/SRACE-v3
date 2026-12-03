@@ -1,12 +1,5 @@
-"""
-greedy_solver.py — Greedy weighted set cover optimizer.
-
-Classic greedy approximation for the Weighted Set Cover problem.
-At each step, selects the appliance with the best ratio of
-(new occupied zones covered) / (power in watts).
-
-Guaranteed O(ln n) approximation ratio for the optimum.
-Runs in O(n_appliances × n_zones) — suitable for real-time (every 30s).
+﻿"""
+greedy_solver.py - Continuous deficit-based greedy optimization.
 """
 
 import numpy as np
@@ -14,91 +7,90 @@ import numpy as np
 from core.coverage import CoverageResult
 
 
-def _greedy_subset(coverage: CoverageResult, appliance_range: range,
-                   occupied: set) -> tuple[list[int], set[int]]:
-    """Run greedy over a subset of appliances (e.g. just fans or just lights)."""
-    selected: list[int] = []
-    uncovered = occupied.copy()
-    used = set()
+def solve_greedy(coverage: CoverageResult) -> dict:
 
-    while uncovered:
-        best_idx = -1
-        best_ratio = -1.0
-        best_new = set()
+    n = coverage.n_appliances
 
-        for ai in appliance_range:
-            if ai in used:
+    states = np.zeros(n, dtype=np.int8)
+
+    current = coverage.evaluate(states)
+
+    iterations = 0
+
+    while not current["feasible"]:
+
+        best_idx = None
+        best_score = 0.0
+
+        for ai in range(n):
+
+            if states[ai] == 1:
                 continue
-            zones_this = coverage.covered_zones(ai)
-            new_zones = zones_this & uncovered
-            if not new_zones:
-                continue
-            ratio = len(new_zones) / coverage.appliance_watts[ai]
-            if ratio > best_ratio:
-                best_ratio = ratio
+
+            candidate = states.copy()
+            candidate[ai] = 1
+
+            result = coverage.evaluate(candidate)
+
+            gain = (
+                current["total_deficit"]
+                - result["total_deficit"]
+            )
+
+            score = (
+                gain / coverage.appliance_watts[ai]
+            )
+
+            if score > best_score + 1e-12:
+
+                best_score = score
                 best_idx = ai
-                best_new = new_zones
 
-        if best_idx == -1:
+        if best_idx is None:
             break
 
-        selected.append(best_idx)
-        used.add(best_idx)
-        uncovered -= best_new
+        states[best_idx] = 1
 
-    return selected, occupied - uncovered
+        current = coverage.evaluate(states)
 
+        iterations += 1
 
-def solve_greedy(coverage: CoverageResult) -> dict:
-    """
-    Greedy weighted set cover — fans and lights optimized SEPARATELY.
+    # Remove redundant appliances while preserving feasibility.
 
-    Fans cover airflow needs, lights cover illumination needs.
-    Running them together causes lights (cheaper per watt) to "steal"
-    coverage from fans, leaving occupied zones with zero airflow.
+    if current["feasible"]:
 
-    Args:
-        coverage: CoverageResult with binary matrix and occupied zones.
+        changed = True
 
-    Returns:
-        dict with:
-            - 'selected': list of appliance IDs to turn on
-            - 'selected_indices': list of integer indices
-            - 'total_watts': total power consumption
-            - 'zones_covered': set of covered occupied zone indices
-    """
-    occupied = coverage.occupied_zones.copy()
-    if not occupied:
-        return {
-            "selected": [],
-            "selected_indices": [],
-            "total_watts": 0.0,
-            "zones_covered": set(),
-        }
+        while changed:
 
-    n_fans = coverage.cfg.n_fans
-    n_total = len(coverage.appliance_ids)
+            changed = False
 
-    # Phase 1: Greedy over fans only (airflow coverage)
-    fan_selected, fan_covered = _greedy_subset(
-        coverage, range(0, n_fans), occupied
+            active = sorted(
+                np.flatnonzero(states),
+                key=lambda i: coverage.appliance_watts[i],
+                reverse=True
+            )
+
+            for ai in active:
+
+                candidate = states.copy()
+                candidate[ai] = 0
+
+                result = coverage.evaluate(candidate)
+
+                if result["feasible"]:
+
+                    states = candidate
+                    changed = True
+
+    result = coverage.evaluate(states)
+
+    result["iterations"] = iterations
+
+    result["solver_status"] = (
+        "Feasible"
+        if result["feasible"]
+        else "Infeasible"
     )
 
-    # Phase 2: Greedy over lights only (illumination coverage)
-    light_selected, light_covered = _greedy_subset(
-        coverage, range(n_fans, n_total), occupied
-    )
-
-    # Merge results
-    selected_indices = fan_selected + light_selected
-    total_watts = sum(coverage.appliance_watts[i] for i in selected_indices)
-    selected_ids = [coverage.appliance_ids[i] for i in selected_indices]
-    zones_covered = fan_covered | light_covered
-
-    return {
-        "selected": selected_ids,
-        "selected_indices": selected_indices,
-        "total_watts": float(total_watts),
-        "zones_covered": zones_covered,
-    }
-
+    return result

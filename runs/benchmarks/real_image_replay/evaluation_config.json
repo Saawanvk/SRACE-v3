@@ -1,0 +1,33 @@
+{
+    "controllers": [
+        "All_ON",
+        "All_OFF",
+        "Exact",
+        "Constrained_Reward",
+        "PPO",
+        "Hybrid_PPO"
+    ],
+    "sequences": [
+        "015",
+        "016",
+        "017"
+    ],
+    "images": 75,
+    "seconds_per_image": 60,
+    "seconds_per_step": 5,
+    "steps_per_image": 12,
+    "timing_is_assumed": true,
+    "reset_between_sequences": true,
+    "occupancy_source": "C:\\Users\\Saawan V Krishnam\\srace-v2\\runs\\airc\\zone_occupancy\\zone_occupancy.csv",
+    "model_path": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\checkpoints\\ppo_358400_steps.zip",
+    "zone_order": [
+        "Z3",
+        "Z6",
+        "Z2",
+        "Z5",
+        "Z1",
+        "Z4"
+    ],
+    "baseline_power_w": 690,
+    "ann_max_training_people_per_zone": 8
+}

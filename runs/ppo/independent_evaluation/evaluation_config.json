@@ -1,0 +1,59 @@
+{
+    "controllers": [
+        "All_ON",
+        "All_OFF",
+        "Random",
+        "PPO_Preliminary",
+        "PPO_Best_Service",
+        "PPO_Best_Reward",
+        "PPO_Balanced",
+        "PPO_Final"
+    ],
+    "scenarios": [
+        "empty",
+        "sparse",
+        "full",
+        "stable",
+        "arrivals",
+        "departures",
+        "dynamic"
+    ],
+    "seeds": [
+        500001,
+        500002,
+        500003,
+        500004,
+        500005,
+        500006,
+        500007,
+        500008,
+        500009,
+        500010,
+        500011,
+        500012,
+        500013,
+        500014,
+        500015,
+        500016,
+        500017,
+        500018,
+        500019,
+        500020
+    ],
+    "reward_weights": {
+        "energy": 1.0,
+        "thermal": 0.5,
+        "airflow": 3.0,
+        "lighting": 3.0,
+        "switching": 0.15
+    },
+    "episode_steps": 360,
+    "tick_seconds": 5,
+    "model_paths": {
+        "PPO_Preliminary": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\balanced_energy2_seed42\\final_model.zip",
+        "PPO_Best_Service": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\best_service_model.zip",
+        "PPO_Best_Reward": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\best_reward_model.zip",
+        "PPO_Balanced": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\checkpoints\\ppo_358400_steps.zip",
+        "PPO_Final": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\final_model.zip"
+    }
+}

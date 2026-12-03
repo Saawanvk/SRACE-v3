@@ -1,0 +1,12 @@
+{
+    "minimum_dwell_seconds": 60,
+    "minimum_reward_improvement": 0.02,
+    "original_switches": 84,
+    "stabilized_switches": 24,
+    "switch_reduction_pct": 71.42857142857143,
+    "energy_difference_wh": -26.8055555555556,
+    "energy_change_pct": -5.6169965075669515,
+    "discomfort_difference_c": -0.0020327646672850808,
+    "feasibility_pct": 100.0,
+    "occupant_service_pct": 100.0
+}

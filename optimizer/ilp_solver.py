@@ -1,102 +1,118 @@
-"""
-ilp_solver.py — Exact ILP optimizer via PuLP CBC.
+﻿"""
+ilp_solver.py - Minimum-power binary linear optimization.
 
-Formulates the Weighted Set Cover as an Integer Linear Program:
-
-    min  Σ_j  w_j · x_j          (minimize total wattage)
-    s.t. Σ_{j: z∈S_j} x_j ≥ 1   for all occupied zones z
-         x_j ∈ {0, 1}
-
-Provably finds the optimal (minimum power) solution.
-Uses PuLP's built-in CBC (COIN-OR Branch and Cut) solver.
+Uses independent cumulative airflow and illumination
+constraints for every occupied zone.
 """
 
-import pulp
 import numpy as np
+import pulp
 
 from core.coverage import CoverageResult
 
 
 def solve_ilp(coverage: CoverageResult) -> dict:
-    """
-    Exact ILP solution for minimum-power appliance subset.
 
-    Args:
-        coverage: CoverageResult with binary matrix and occupied zones.
+    n = coverage.n_appliances
+    nf = coverage.cfg.n_fans
+    nl = coverage.cfg.n_lights
 
-    Returns:
-        dict with:
-            - 'selected': list of appliance IDs to turn on
-            - 'selected_indices': list of integer indices
-            - 'total_watts': total power consumption
-            - 'zones_covered': set of covered occupied zone indices
-            - 'solver_status': PuLP status string
-    """
-    occupied = coverage.occupied_zones
-    if not occupied:
-        return {
-            "selected": [],
-            "selected_indices": [],
-            "total_watts": 0.0,
-            "zones_covered": set(),
-            "solver_status": "Optimal (trivial)",
-        }
+    if not coverage.occupied_zones:
 
-    n_appliances = len(coverage.appliance_ids)
-    occupied_list = sorted(occupied)
+        result = coverage.evaluate(
+            np.zeros(n, dtype=np.int8)
+        )
 
-    # --- Create ILP problem ---
-    prob = pulp.LpProblem("SRACE_SetCover", pulp.LpMinimize)
+        result["solver_status"] = "Optimal"
 
-    # Binary decision variables: x_j = 1 if appliance j is selected
+        return result
+
+    all_on = coverage.evaluate(
+        np.ones(n, dtype=np.int8)
+    )
+
+    if not all_on["feasible"]:
+
+        all_on["solver_status"] = "Infeasible"
+
+        return all_on
+
+    problem = pulp.LpProblem(
+        "SRACE_MinimumPower",
+        pulp.LpMinimize
+    )
+
     x = [
-        pulp.LpVariable(f"x_{coverage.appliance_ids[j]}", cat=pulp.LpBinary)
-        for j in range(n_appliances)
+        pulp.LpVariable(
+            f"x_{i}",
+            cat=pulp.LpBinary
+        )
+        for i in range(n)
     ]
 
-    # Objective: minimize total power
-    prob += pulp.lpSum(
-        coverage.appliance_watts[j] * x[j] for j in range(n_appliances)
-    ), "TotalPower"
+    # Objective: minimize power.
 
-    # Constraints: every occupied zone must be covered by ≥1 appliance
-    for zi in occupied_list:
-        covering = [
-            j for j in range(n_appliances)
-            if coverage.binary[j, zi] == 1
-        ]
-        if covering:
-            prob += (
-                pulp.lpSum(x[j] for j in covering) >= 1,
-                f"Cover_zone_{zi}",
-            )
-        # If no appliance covers this zone, constraint is infeasible
-        # but we allow it — solver will still find best partial solution
+    problem += pulp.lpSum(
+        float(coverage.appliance_watts[i]) * x[i]
+        for i in range(n)
+    )
 
-    # Solve (suppress output)
-    prob.solve(pulp.PULP_CBC_CMD(msg=0))
+    # Independent physical service constraints.
 
-    status = pulp.LpStatus[prob.status]
+    for zi in sorted(coverage.occupied_zones):
 
-    # Extract solution
-    selected_indices = [
-        j for j in range(n_appliances)
-        if x[j].varValue is not None and x[j].varValue > 0.5
-    ]
+        problem += (
+            pulp.lpSum(
+                float(coverage.airflow_matrix[fi, zi])
+                * x[fi]
+                for fi in range(nf)
+            ) >= coverage.target_airflow,
+            f"Airflow_zone_{zi}"
+        )
 
-    total_watts = sum(coverage.appliance_watts[j] for j in selected_indices)
-    selected_ids = [coverage.appliance_ids[j] for j in selected_indices]
+        problem += (
+            pulp.lpSum(
+                float(coverage.lux_matrix[li, zi])
+                * x[nf + li]
+                for li in range(nl)
+            ) >= (
+                coverage.target_lux
+                - coverage.ambient_lux
+            ),
+            f"Lighting_zone_{zi}"
+        )
 
-    # Verify which zones are actually covered
-    zones_covered = set()
-    for j in selected_indices:
-        zones_covered |= coverage.covered_zones(j)
-    zones_covered &= occupied  # only count occupied zones
+    problem.solve(
+        pulp.PULP_CBC_CMD(msg=False)
+    )
 
-    return {
-        "selected": selected_ids,
-        "selected_indices": selected_indices,
-        "total_watts": float(total_watts),
-        "zones_covered": zones_covered,
-        "solver_status": status,
-    }
+    status = pulp.LpStatus[problem.status]
+
+    if status != "Optimal":
+
+        result = coverage.evaluate(
+            np.zeros(n, dtype=np.int8)
+        )
+
+        result["solver_status"] = status
+
+        return result
+
+    states = np.array([
+        int(
+            var.varValue is not None
+            and var.varValue > 0.5
+        )
+        for var in x
+    ], dtype=np.int8)
+
+    result = coverage.evaluate(states)
+
+    result["solver_status"] = status
+
+    if not result["feasible"]:
+        raise RuntimeError(
+            "ILP solution failed physical verification"
+        )
+
+    return result

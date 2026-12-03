@@ -1,0 +1,51 @@
+{
+    "training_seeds": [
+        42,
+        123,
+        456
+    ],
+    "training_timesteps": 358400,
+    "evaluation_seeds": [
+        600001,
+        600002,
+        600003,
+        600004,
+        600005,
+        600006,
+        600007,
+        600008,
+        600009,
+        600010,
+        600011,
+        600012,
+        600013,
+        600014,
+        600015,
+        600016,
+        600017,
+        600018,
+        600019,
+        600020
+    ],
+    "scenarios": [
+        "empty",
+        "sparse",
+        "full",
+        "stable",
+        "arrivals",
+        "departures",
+        "dynamic"
+    ],
+    "reward_weights": {
+        "energy": 1.0,
+        "thermal": 0.5,
+        "airflow": 3.0,
+        "lighting": 3.0,
+        "switching": 0.15
+    },
+    "model_paths": {
+        "Seed_42": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\extended_energy2_seed42\\checkpoints\\ppo_358400_steps.zip",
+        "Seed_123": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\reproducibility_energy2_seed123\\final_model.zip",
+        "Seed_456": "C:\\Users\\Saawan V Krishnam\\srace-v2\\models\\srace_v3\\reproducibility_energy2_seed456\\final_model.zip"
+    }
+}

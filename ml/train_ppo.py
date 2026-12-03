@@ -1,131 +1,389 @@
-"""
-train_ppo.py — Train a PPO agent for SRACE room automation.
+﻿"""
+SRACE-v3 PPO training pipeline.
 
-Usage:
-    python ml/train_ppo.py                    # Quick test (1k steps)
-    python ml/train_ppo.py --timesteps 2000000  # Full training run
-
-The trained model is saved to models/srace_ppo.zip
+Supports:
+- Configurable training timesteps
+- Reproducible random seeds
+- Parallel simulation environments
+- Separate evaluation environments
+- TensorBoard logging
+- Periodic model checkpoints
+- Best-model saving
+- Training metadata
 """
 
 import argparse
-import os
-import sys
+import json
 import time
+from pathlib import Path
+from datetime import datetime
 
-# Ensure project root is importable
-_project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if _project_root not in sys.path:
-    sys.path.insert(0, _project_root)
+import numpy as np
+import torch
+import gymnasium
+import stable_baselines3
 
 from stable_baselines3 import PPO
-from stable_baselines3.common.env_util import make_vec_env
-from stable_baselines3.common.callbacks import EvalCallback
+
+from stable_baselines3.common.env_util import (
+    make_vec_env
+)
+
+from stable_baselines3.common.callbacks import (
+    CheckpointCallback,
+    EvalCallback,
+    CallbackList
+)
+
+from stable_baselines3.common.utils import (
+    set_random_seed
+)
 
 from ml.gym_env import SRACEEnv
 
+from ml.reward import REWARD_WEIGHTS
 
-def make_env():
-    """Factory function for vectorized env creation."""
-    return SRACEEnv()
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+MODEL_ROOT = PROJECT_ROOT / "models/srace_v3"
+
+LOG_ROOT = PROJECT_ROOT / "runs/ppo"
+
+
+def parse_args():
+
+    parser = argparse.ArgumentParser(
+        description="Train SRACE-v3 PPO agent"
+    )
+
+    parser.add_argument(
+        "--timesteps",
+        type=int,
+        default=10240
+    )
+
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42
+    )
+
+    parser.add_argument(
+        "--n-envs",
+        type=int,
+        default=4
+    )
+
+    parser.add_argument(
+        "--run-name",
+        type=str,
+        default=None
+    )
+
+    return parser.parse_args()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="SRACE PPO Training")
-    parser.add_argument(
-        "--timesteps", type=int, default=1000,
-        help="Total training timesteps (default: 1000 for testing)"
-    )
-    parser.add_argument(
-        "--n-envs", type=int, default=4,
-        help="Number of parallel environments (default: 4)"
-    )
-    parser.add_argument(
-        "--lr", type=float, default=3e-4,
-        help="Learning rate (default: 3e-4)"
-    )
-    parser.add_argument(
-        "--resume", type=str, default=None,
-        help="Path to existing model to resume training from"
-    )
-    parser.add_argument(
-        "--eval_freq", type=int, default=50000,
-        help="Evaluation frequency (default: 50000)"
-    )
-    args = parser.parse_args()
 
-    print("\n" + "═" * 60)
-    print("  SRACE v2 — PPO Training")
-    print("═" * 60)
-    print(f"  Timesteps : {args.timesteps:,}")
-    print(f"  Parallel  : {args.n_envs} environments")
-    print(f"  LR        : {args.lr}")
-    print(f"  Resume    : {args.resume or 'No (fresh start)'}")
-    print("═" * 60 + "\n")
+    args = parse_args()
 
-    # ── Create vectorized environments ──
-    print("  Creating vectorized environments...")
-    vec_env = make_vec_env(make_env, n_envs=args.n_envs)
+    if args.timesteps <= 0:
+        raise ValueError("Timesteps must be positive")
 
-    # ── Create or load model ──
-    model_dir = os.path.join(_project_root, "models")
-    os.makedirs(model_dir, exist_ok=True)
-    model_path = os.path.join(model_dir, "srace_ppo")
+    if args.n_envs <= 0:
+        raise ValueError("Number of environments must be positive")
 
-    if args.resume:
-        print(f"  Loading model from {args.resume}...")
-        model = PPO.load(args.resume, env=vec_env)
-        model.learning_rate = args.lr
-    else:
-        print("  Initialising PPO agent...")
-        model = PPO(
-            "MlpPolicy",
-            vec_env,
-            verbose=1,
-            learning_rate=args.lr,
-            n_steps=256,           # steps per rollout per env
-            batch_size=64,
-            n_epochs=10,
-            gamma=0.99,
-            gae_lambda=0.95,
-            clip_range=0.2,
-            ent_coef=0.01,         # entropy bonus for exploration
-            # tensorboard_log=os.path.join(_project_root, "logs", "ppo_tensorboard"),
+    torch.set_num_threads(2)
+
+    set_random_seed(args.seed)
+
+    run_name = args.run_name or (
+        f"ppo_seed{args.seed}_"
+        f"{datetime.now():%Y%m%d_%H%M%S}"
+    )
+
+    model_dir = MODEL_ROOT / run_name
+    log_dir = LOG_ROOT / run_name
+
+    if model_dir.exists() or log_dir.exists():
+        raise FileExistsError(
+            f"Run already exists: {run_name}. "
+            "Choose a different run name."
         )
 
-    # ── Evaluation callback ──
-    eval_env = make_vec_env(make_env, n_envs=1)
+    model_dir.mkdir(
+        parents=True,
+        exist_ok=False
+    )
+
+    log_dir.mkdir(
+        parents=True,
+        exist_ok=False
+    )
+
+    checkpoint_dir = model_dir / "checkpoints"
+    best_model_dir = model_dir / "best_model"
+
+    checkpoint_dir.mkdir()
+    best_model_dir.mkdir()
+
+    # Separate training and evaluation seeds.
+
+    eval_seed = args.seed + 100000
+
+    train_env = make_vec_env(
+        SRACEEnv,
+        n_envs=args.n_envs,
+        seed=args.seed,
+        monitor_dir=str(log_dir / "train_monitor"),
+        env_kwargs={
+            "scenario": "random"
+        }
+    )
+
+    eval_env = make_vec_env(
+        SRACEEnv,
+        n_envs=1,
+        seed=eval_seed,
+        monitor_dir=str(log_dir / "eval_monitor"),
+        env_kwargs={
+            "scenario": "random"
+        }
+    )
+
+    policy_kwargs = {
+        "activation_fn": torch.nn.Tanh,
+        "net_arch": {
+            "pi": [128, 128],
+            "vf": [128, 128]
+        }
+    }
+
+    hyperparameters = {
+        "learning_rate": 3e-4,
+        "n_steps": 512,
+        "batch_size": 128,
+        "n_epochs": 10,
+        "gamma": 0.99,
+        "gae_lambda": 0.95,
+        "clip_range": 0.2,
+        "ent_coef": 0.01,
+        "vf_coef": 0.5,
+        "max_grad_norm": 0.5
+    }
+
+    model = PPO(
+        policy="MlpPolicy",
+        env=train_env,
+        policy_kwargs=policy_kwargs,
+        tensorboard_log=str(
+            log_dir / "tensorboard"
+        ),
+        seed=args.seed,
+        device="cpu",
+        verbose=1,
+        **hyperparameters
+    )
+
+    total_parameters = sum(
+        p.numel()
+        for p in model.policy.parameters()
+        if p.requires_grad
+    )
+
+    print("\n" + "=" * 65)
+    print("SRACE-v3 PPO TRAINING")
+    print("=" * 65)
+
+    print("Run:", run_name)
+    print("Device:", model.device)
+    print("Seed:", args.seed)
+    print("Evaluation seed:", eval_seed)
+    print("Training environments:", args.n_envs)
+    print("Requested timesteps:", args.timesteps)
+
+    print(
+        "Observation space:",
+        train_env.observation_space
+    )
+
+    print(
+        "Action space:",
+        train_env.action_space
+    )
+
+    print(
+        "Trainable parameters:",
+        total_parameters
+    )
+
+    print("\nNeural network architecture:")
+    print(model.policy)
+
+    print("\nReward weights:")
+    print(REWARD_WEIGHTS)
+
+    metadata = {
+        "run_name": run_name,
+        "seed": args.seed,
+        "evaluation_seed": eval_seed,
+        "requested_timesteps": args.timesteps,
+        "n_envs": args.n_envs,
+        "device": str(model.device),
+        "trainable_parameters": total_parameters,
+        "observation_shape": list(
+            train_env.observation_space.shape
+        ),
+        "action_shape": list(
+            train_env.action_space.shape
+        ),
+        "actor_layers": [128, 128],
+        "critic_layers": [128, 128],
+        "activation": "Tanh",
+        "hyperparameters": hyperparameters,
+        "reward_weights": REWARD_WEIGHTS,
+        "torch_version": str(torch.__version__),
+        "numpy_version": np.__version__,
+        "gymnasium_version": gymnasium.__version__,
+        "sb3_version": stable_baselines3.__version__
+    }
+
+    with open(
+        log_dir / "training_config.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            metadata,
+            file,
+            indent=4
+        )
+
+    checkpoint_callback = CheckpointCallback(
+        save_freq=max(
+            10240 // args.n_envs, 1
+        ),
+        save_path=str(checkpoint_dir),
+        name_prefix="srace_ppo"
+    )
+
     eval_callback = EvalCallback(
         eval_env,
-        best_model_save_path=os.path.join(model_dir, "best"),
-        log_path=os.path.join(model_dir, "eval_logs"),
-        eval_freq=args.eval_freq,
-        n_eval_episodes=5,
+        best_model_save_path=str(best_model_dir),
+        log_path=str(log_dir / "evaluations"),
+        eval_freq=max(
+            2048 // args.n_envs, 1
+        ),
+        n_eval_episodes=7,
         deterministic=True,
-        verbose=1,
+        render=False,
+        verbose=1
     )
 
-    # ── Train ──
-    print(f"\n  Starting training for {args.timesteps:,} timesteps...\n")
-    t0 = time.perf_counter()
+    callbacks = CallbackList([
+        checkpoint_callback,
+        eval_callback
+    ])
 
-    model.learn(
-        total_timesteps=args.timesteps,
-        callback=eval_callback,
-        progress_bar=False,
-    )
+    start = time.perf_counter()
 
-    elapsed = time.perf_counter() - t0
-    fps = args.timesteps / elapsed
+    try:
 
-    # ── Save ──
-    model.save(model_path)
-    print(f"\n{'═' * 60}")
-    print(f"  Training complete!")
-    print(f"  Time     : {elapsed:.1f}s ({fps:.0f} steps/sec)")
-    print(f"  Model    : {model_path}.zip")
-    print(f"  Best     : {os.path.join(model_dir, 'best', 'best_model.zip')}")
-    print(f"{'═' * 60}\n")
+        model.learn(
+            total_timesteps=args.timesteps,
+            callback=callbacks,
+            tb_log_name="PPO",
+            progress_bar=False
+        )
+
+        final_path = model_dir / "final_model"
+
+        model.save(str(final_path))
+
+        elapsed = time.perf_counter() - start
+
+        metadata.update({
+            "actual_timesteps": model.num_timesteps,
+            "training_seconds": elapsed,
+            "final_model": str(final_path) + ".zip",
+            "best_mean_reward": (
+                float(eval_callback.best_mean_reward)
+                if np.isfinite(eval_callback.best_mean_reward)
+                else None
+            )
+        })
+
+        with open(
+            log_dir / "training_config.json",
+            "w",
+            encoding="utf-8"
+        ) as file:
+
+            json.dump(
+                metadata,
+                file,
+                indent=4
+            )
+
+        print("\n" + "=" * 65)
+        print("PPO TRAINING COMPLETED")
+        print("=" * 65)
+
+        print(
+            "Actual timesteps:",
+            model.num_timesteps
+        )
+
+        print(
+            "Training duration:",
+            round(elapsed, 2),
+            "seconds"
+        )
+
+        print(
+            "Trainable parameters:",
+            total_parameters
+        )
+
+        print(
+            "Best evaluation reward:",
+            eval_callback.best_mean_reward
+        )
+
+        print(
+            "Final model:",
+            str(final_path) + ".zip"
+        )
+
+        print(
+            "Best model directory:",
+            best_model_dir
+        )
+
+        print(
+            "Training logs:",
+            log_dir
+        )
+
+    except KeyboardInterrupt:
+
+        interrupted_path = (
+            model_dir / "interrupted_model"
+        )
+
+        model.save(str(interrupted_path))
+
+        print(
+            "\nTraining interrupted. Model saved:",
+            interrupted_path
+        )
+
+    finally:
+
+        train_env.close()
+        eval_env.close()
 
 
 if __name__ == "__main__":

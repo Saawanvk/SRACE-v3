@@ -1,0 +1,15 @@
+{
+    "total_steps": 50400,
+    "occupied_steps": 40236,
+    "empty_steps": 10164,
+    "accepted_ppo_actions": 38298,
+    "optimizer_corrections": 1938,
+    "occupied_correction_pct": 4.816582165225172,
+    "occupied_acceptance_pct": 95.18341783477483,
+    "changed_actions": 1986,
+    "overall_action_change_pct": 3.9404761904761907,
+    "empty_shutdown_overrides": 48,
+    "corrected_appliance_bits": 9465,
+    "mean_power_delta_from_proposal_w": 3.6913690476190477,
+    "paired_energy_delta_vs_raw_ppo_wh": -2.7448908730158825
+}
