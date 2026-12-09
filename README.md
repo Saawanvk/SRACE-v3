@@ -1,157 +1,185 @@
-# SRACE v2: Smart Room Automation & Control Engine
+# SRACE v3 — Smart Room Automation & Control Engine
 
-> Generalised intelligent room automation platform that works for any room (classroom, office, staff room, auditorium) controlled via a single JSON config file. Not a fixed installation but a deployable system.
+SRACE is a research platform for occupancy-aware classroom energy management, combining computer vision, physics-based simulation, mathematical optimization and reinforcement learning. The goal is to reduce unnecessary fan and lighting operation while maintaining service to occupied zones.
 
-![SRACE System Architecture](output/srace_flowchart.png)
+## Project status
 
-## The Problem
-Institutional buildings waste 40% electricity running all fans and lights regardless of how many people are present or where they sit. Existing systems use dumb binary thresholds: everything on or everything off.
+The Python research pipeline, trained models, evaluation and FastAPI backend are implemented. On December 9, 2026, the local health endpoint confirmed that the model is loaded and the backend is ready in Stable Hybrid PPO mode. Unity integration scripts are implemented; editor compilation, scene validation, camera integration and the final end-to-end demonstration remain pending.
 
-SRACE fixes this with real intelligence: physics-based models, mathematical optimization, and reinforcement learning to run only the appliances that matter.
+## Architecture
 
-## System Architecture
-
-**Vision Pipeline:** S23 Ultra and Unity NavMesh Agents provide YOLOv8, ArUco, or Zone triggers to get zone counts every 5 seconds.
-
-**Physics Engine (Python and C#):**
-* Airflow: Gaussian decay
-* Thermal: ODE solved with RK45 (Python) or RK4 (C#)
-* CO2: Mass balance ODE (Python RK45 or C# RK4)
-* Lighting: Cosine-law (inverse square)
-* Output: Coverage matrix C[appliance][zone] (fans, lights, projectors)
-
-**Optimizer Tier (3 solvers):**
-* Greedy (real time, every 30s): 3-phase for fans, lights, projectors
-* ILP via PuLP (exact optimal, every 60s)
-* GA evolutionary (multi-objective, 80 generations)
-
-**PPO RL Agent (Stable-Baselines3):**
-* State: crowd, temps, CO2, lux, appliance states (incl. projectors)
-* Action: which fans/lights/projectors to toggle
-* Reward: penalize power, reward comfort, penalize switching, reward air quality, penalize danger, ensure stability
-
-**Real-Time Communication:**
-* MQTT bridge (paho-mqtt): pub/sub for RPi, Unity, dashboard
-* FastAPI REST: 10+ endpoints (room_state, ppo_action, anomalies, mqtt_status)
-* River anomaly detection: streaming ML for sensor drift alerts
-
-**Four simultaneous outputs:**
-* Unity 3D with Power HUD: fans, lights, projectors, temp/CO2 bars, zone heatmap
-* Live HTML Dashboard: projector chips, anomaly alerts, MQTT status
-* FastAPI Swagger UI: live data, power metrics, anomaly stats
-* RPi LED Panel: MQTT-driven appliance state indicators
-
-## Features and Capabilities
-
-* **Python Core**: Config loader, physics models, coverage matrix, Greedy and ILP optimizers, orchestrator, and Matplotlib visualization.
-* **Unity Simulation**: Code-generated 3D room, animated fans and lights, zone heatmap, orbit camera, C# physics ports, and Live Power HUD.
-* **RL, Backend, and Integration**: Gymnasium environment, PPO pipeline, multi-objective reward function, FastAPI backend, Unity to Python bridge, GA optimizer, and Live HTML dashboard.
-* **Advanced Functionality**: Projector appliance type, C# Thermal and CO2 ODE models, PPO environment updated for projectors, MQTT real-time bridge, River streaming anomaly detection, and PPO diagnostics toolkit.
-
-## Visualizations
-
-### PPO vs Baselines Performance
-![PPO vs Baselines Chart](output/ppo_vs_baselines.png)
-
-### Room Occupancy: Full Room Scenario
-![Full Room Scenario Visualization](output/full_room.png)
-
-### Room Occupancy: Cluster Center Scenario
-![Cluster Center Scenario Visualization](output/cluster_center.png)
-
-## Repository Structure
-
-* `config/`: JSON configuration files for various room types (classroom, office, auditorium).
-* `core/`: Room data models and coverage matrix builder.
-* `physics/`: Python implementations of airflow, thermal, CO2, and lighting models.
-* `optimizer/`: Solvers including Greedy, ILP, and Genetic Algorithm.
-* `ml/`: Gymnasium environment, reward function, PPO training/testing, and anomaly detection.
-* `backend/`: FastAPI application and MQTT bridge.
-* `models/`: Saved models including the trained PPO agent.
-* `Assets/SRACE/Scripts/`: Unity C# simulation scripts (Core, Environment, Physics).
-
-## Mathematics and Physics
-
-| Formula | Used For | Module |
-|---------|----------|--------|
-| `v(f,z) = v_peak * exp(-d^2/(2*sigma^2))`, sigma = radius/2 | Airflow per zone from each fan | `physics/airflow.py` |
-| `dT/dt = -a*v*(T-T_target) + Q_occ/(rho*cp*V) + k*(T_amb-T)` | Temperature forecast (5 min, RK45) | `physics/thermal.py` |
-| `dC/dt = (n*G)/(V) - lambda_vent*(C-C_ambient)` | CO2 per zone over time | `physics/co2_model.py` |
-| `E = (Phi*cos^3(theta))/(2*pi*h^2)` | Lux per zone from each ceiling light | `physics/lighting.py` |
-| `min sum(w_j * x_j) s.t. coverage >= 1 for all occupied zones` | Minimum power appliance subset | `optimizer/ilp_solver.py` |
-| Fitness = coverage_fraction - alpha * power_fraction | GA multi-objective evolution | `optimizer/ga_solver.py` |
-
-### PPO Reward Function
-
-`R = -alpha*power + beta*comfort - gamma*switching + delta*air_quality - epsilon*danger`
-
-* `alpha = 0.15` (power penalty, doubled for <30% occupancy)
-* `beta = 0.55` (comfort: 40% temp + 30% CO2 + 15% coverage + 15% lux)
-* `gamma = 0.05` (switching penalty)
-* `delta = 0.15` (air quality bonus)
-* `epsilon = 0.50` (danger penalty: >35C or >1200 ppm CO2)
-
-Empty room: all off = +0.5, each active appliance = -0.5 penalty.
-
-## Running the Project
-
-### Prerequisites
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+```mermaid
+flowchart TD
+    A[Classroom images] --> B[Fine-tuned YOLOv8n]
+    B --> C[Six-zone occupancy mapping]
+    C --> D[Python physics and coverage models]
+    D --> E[Optimization and PPO controllers]
+    E --> F[Stable Hybrid PPO constraint and switching logic]
+    F --> G[FastAPI simulation backend]
+    G --> H[Unity visualization]
 ```
 
-### Python Pipeline
-```bash
-python3 main.py
+Python is authoritative for physics and appliance decisions. Unity visualizes backend responses and advances the simulation. Keep only one client responsible for POST /step.
+
+## Classroom configuration
+
+| Parameter | Value |
+|---|---|
+| Room dimensions | 10.8 × 7.6 × 2.86 m |
+| Zones | 6 |
+| Fans | 6 |
+| Lights | 6 |
+| Maximum appliance power | 690 W |
+| Zone order | Z3, Z6, Z2, Z5, Z1, Z4 |
+
+## Implemented components
+
+- Fine-tuned YOLOv8n classroom person detection and homography-based zone mapping.
+- Airflow, thermal, CO2 and lighting simulation with appliance coverage models.
+- Greedy, integer linear programming (ILP), genetic algorithm (GA) and exhaustive optimization.
+- PPO neural network training using a Gymnasium environment and Stable-Baselines3.
+- Independent PPO evaluation and multi-seed reproducibility experiments.
+- Hybrid PPO constraint enforcement and Stable Hybrid PPO switching stabilization.
+- Real-image occupancy replay and classical/sequential controller benchmarks.
+- FastAPI backend, integration tests and Unity C# API client and manager.
+
+### Backend controller modes
+
+| Mode | Description |
+|---|---|
+| `exact` | Exact optimization |
+| `constrained_reward` | Constrained reward-based control |
+| `ppo` | Trained PPO policy |
+| `hybrid_ppo` | PPO with constraint enforcement |
+| `stable_hybrid_ppo` | Hybrid PPO with switching stabilization (default) |
+
+## Research results
+
+Stable Hybrid PPO real-image replay results, as documented in the development handover:
+
+| Metric | Result |
+|---|---:|
+| Simulated energy savings | 47.78% |
+| Airflow and lighting service feasibility | 100% |
+| Occupant service | 100% |
+| Appliance switches | 24 |
+| Switching reduction versus original Hybrid PPO | 71.43% |
+
+These are simulation results, not measured physical energy savings or evidence of physical hardware deployment.
+
+![Energy savings](runs/benchmarks/real_image_replay/energy_savings.png)
+
+![Service feasibility](runs/benchmarks/real_image_replay/feasibility.png)
+
+![Appliance switching](runs/benchmarks/real_image_replay/switches.png)
+
+Additional results are available in [benchmarks](runs/benchmarks), [PPO evaluations](runs/ppo) and [occupancy evaluations](runs/airc).
+
+## Getting started
+
+### 1. Python environment (Windows PowerShell)
+
+Recommended Python version: 3.12.
+
+```powershell
+python -m venv venv
+.\venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+python -m pip install pandas tensorboard httpx
 ```
-Output: terminal results and visualizations in `./output/`.
 
-### PPO Training and Evaluation
-```bash
-# Train PPO agent (quick test)
-python3 ml/train_ppo.py --timesteps 1000
+Verify that the PuLP CBC solver is available for ILP tests. Raw datasets must be obtained separately.
 
-# Evaluate trained model
-python3 ml/test_ppo.py --episodes 10 --render
+### 2. Test and start the backend
+
+```powershell
+python test_backend_v3.py
+python -m uvicorn backend.api:app --host 127.0.0.1 --port 8000
 ```
 
-### FastAPI Backend
-```bash
-source venv/bin/activate
-uvicorn backend.api:app --reload --port 8000
+- API documentation: http://127.0.0.1:8000/docs
+- Health endpoint: http://127.0.0.1:8000/health
+
+Expected health response (also observed locally on December 9, 2026):
+
+```json
+{
+  "status": "ready",
+  "model_loaded": true,
+  "mode": "stable_hybrid_ppo",
+  "available_modes": ["exact", "constrained_reward", "ppo", "hybrid_ppo", "stable_hybrid_ppo"],
+  "zones": 6,
+  "appliances": 12,
+  "simulation_only": true
+}
 ```
-Access Swagger UI at `http://localhost:8000/docs`.
 
-### Live Dashboard
-Start the API first, then open `dashboard.html` in any browser.
+### 3. Unity integration
 
-### Unity Simulation
-1. Open the project in Unity (2022.3+ with URP).
-2. Drag `default_room.json` into `Assets/SRACE/Resources/`.
-3. Add `SRACEManager` to an empty GameObject.
-4. Press Play.
+Use Unity **6000.3.14f1**. Keep the backend running while opening the existing Unity project. Verify compilation and scene references before entering Play mode.
 
-## Test Scenarios
+Key files:
+- [SRACEManager.cs](Assets/SRACE/Scripts/Core/SRACEManager.cs)
+- [SRACEApiClient.cs](Assets/SRACE/Scripts/Core/SRACEApiClient.cs)
+- [Classroom configuration](Assets/SRACE/Resources/classroom_real.json)
 
-| Scenario | Occupancy | Expected Behavior |
-|----------|-----------|-------------------|
-| Empty Room | 0 people | All appliances OFF, 0W |
-| Single Person | 1 in zone 0 | 1-2 fans + 1-2 lights near zone 0 |
-| Center Cluster | 11 in zones 5,6,9,10 | Center fans + lights only |
-| Full Room | 48 people (4/zone) | Most appliances ON, near max power |
-| Front Row Only | 20 in zones 0-3 | Front-row appliances only, back OFF |
+Keyboard controls implemented in the handover:
 
-## Subject Mappings (Academic)
-* **Computer Networks**: REST API, Unity to Python polling, JSON protocol.
-* **Data Analysis & Algorithms**: Greedy O(n log n), ILP solver, GA evolutionary, coverage analysis.
-* **Discrete Mathematics**: Weighted Set Cover (NP-hard), ILP binary variables, bipartite coverage graph.
-* **AI and ML**: PPO RL agent, custom Gymnasium env, multi-objective reward shaping.
+| Key | Action |
+|---|---|
+| 1 | Empty classroom |
+| 2 | Single occupant |
+| 3 | Middle-zone cluster |
+| 4 | Full classroom |
+| 5 | Front-row occupancy |
+| M | Cycle controllers |
+| R | Reset simulation |
+| Space | Manual simulation tick |
+| T | Pause or resume automatic ticks |
 
-## Team Highlights
+## Selected trained models
 
-* **Generalised Design**: Works for any room via JSON config.
-* **Multi-domain Expertise**: Combines CV, RL, combinatorics, physics, IoT, and distributed systems.
-* **Triple Optimizer Approach**: Greedy for real-time, ILP for verification, and GA for multi-objective optimization.
+- PPO: `models/srace_v3/extended_energy2_seed42/checkpoints/ppo_358400_steps.zip`
+- YOLO: `runs/detect/runs/airc/yolov8n_classroom/weights/best.pt`
+
+No additional ANN training is required for the planned demonstration.
+
+## Repository structure
+
+| Path | Purpose |
+|---|---|
+| `config/` | Classroom and camera calibration configuration |
+| `core/` | Room models, coverage and occupancy adapters |
+| `vision/` | Zone mapping |
+| `physics/` | Airflow, thermal, CO2 and lighting models |
+| `optimizer/` | Classical, sequential and hybrid controllers |
+| `ml/` | PPO environments, training and evaluation |
+| `backend/` | FastAPI and control service |
+| `models/` | Trained model checkpoints |
+| `runs/` | Research metrics, plots and selected model outputs |
+| `Assets/SRACE/` | Unity integration scripts and resources |
+
+## Final integration checklist
+
+- [x] Python research pipeline and model training
+- [x] Independent evaluation and reproducibility experiments
+- [x] Backend implementation and documented integration testing
+- [x] Unity integration scripts updated
+- [x] Local backend health and model loading verified
+- [ ] Verify Unity C# compilation
+- [ ] Verify scene component references
+- [ ] Verify six fans, six lights and six zones
+- [ ] Test keyboard occupancy presets
+- [ ] Compare Unity HUD with backend room state
+- [ ] Validate camera occupancy integration
+- [ ] Complete end-to-end demonstration
+
+## Limitations
+
+- Simulation only; physical hardware deployment has not been validated.
+- Camera calibration and physical parameters contain assumptions.
+- Raw datasets are not bundled.
+- Legacy v2 entry points and features may require adaptation to v3.
+- Unity runtime validation remains pending.
+
+See [SRACE-v3 Development Handover](SRACE_V3_HANDOVER.md) for detailed technical status, setup and integration notes.
